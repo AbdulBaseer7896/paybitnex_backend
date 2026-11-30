@@ -20,11 +20,14 @@ from django.core.cache import cache
 
 from myapp.serializers.User_serializers import (
     CustomTokenObtainPairSerializer, UserSerializer, ChangePasswordSerializer,
+    GoogleAuthSerializer,
 )
+from myapp.Models.Auth_models import UserRole
 from myapp.Models.Audit_models import AuditLog
 from myapp.Models.EmailOTP_models import EmailOTP, OTPPurpose
 from myapp.Utils.async_helpers import async_is_valid
 from myapp.Utils.email_tasks import send_email_async
+from myapp.Utils.google_auth import verify_google_token
 from myapp.Utils.staff_alerts import notify_staff
 from asgiref.sync import sync_to_async
 
@@ -79,6 +82,223 @@ class LoginView(TokenObtainPairView):
 
 class RefreshView(TokenRefreshView):
     permission_classes = [AllowAny]
+
+
+class GoogleAuthView(APIView):
+    """
+    POST /auth/google/   { token: str, totp_code?: str }
+    Authenticate with Google OAuth token (signup or login).
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [LoginRateThrottle]
+
+    def post(self, request):
+        serializer = GoogleAuthSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        token_str = serializer.validated_data["token"]
+
+        try:
+            google_data = verify_google_token(token_str)
+        except ValueError as exc:
+            return Response(
+                {
+                    "detail": "Invalid or expired Google token",
+                    "code": "GOOGLE_TOKEN_INVALID",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        except Exception:
+            logger.exception("Google token verification failed")
+            return Response(
+                {
+                    "detail": "Google authentication failed. Please try again.",
+                    "code": "INTERNAL_ERROR",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        google_id = google_data.get("google_id")
+        email = (google_data.get("email") or "").lower().strip()
+
+        if not email:
+            return Response(
+                {
+                    "detail": "Google account email not found (missing scope: email)",
+                    "code": "VALIDATION_ERROR",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = None
+        if google_id:
+            user = User.objects.filter(google_id=google_id).first()
+
+        if not user:
+            existing_user = User.objects.filter(email__iexact=email).first()
+            if existing_user:
+                return Response(
+                    {
+                        "detail": "An account with this email was registered using email and password. Please log in with your password.",
+                        "code": "EMAIL_ALREADY_EXISTS",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        is_new_user = False
+        if user:
+            if not user.is_active:
+                return Response(
+                    {
+                        "detail": "This account is disabled",
+                        "code": "ACCOUNT_INACTIVE",
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            update_user_fields = []
+            if not user.email_verified:
+                user.email_verified = True
+                user.verification_deadline = None
+                update_user_fields.extend(["email_verified", "verification_deadline"])
+            # If full_name is missing or placeholder and Google provides one, populate it
+            google_name = (google_data.get("name") or "").strip()
+            if google_name and (not user.full_name or user.full_name.lower() in ("user", "")):
+                user.full_name = google_name[:150]
+                update_user_fields.append("full_name")
+            if update_user_fields:
+                update_user_fields.append("updated_at")
+                user.save(update_fields=list(set(update_user_fields)))
+        else:
+            is_new_user = True
+            given_name = (google_data.get("given_name") or "").strip()
+            family_name = (google_data.get("family_name") or "").strip()
+            name = (google_data.get("name") or "").strip()
+
+            if name:
+                full_name = name[:150]
+            elif given_name or family_name:
+                full_name = f"{given_name} {family_name}".strip()[:150]
+            else:
+                full_name = email.split("@")[0][:150]
+
+            if not full_name:
+                full_name = "User"
+
+            with transaction.atomic():
+                user = User(
+                    email=email,
+                    full_name=full_name,
+                    google_id=google_id,
+                    role=UserRole.CUSTOMER,
+                    is_active=True,
+                    email_verified=True,
+                    verification_deadline=None,
+                    is_profile_complete=False,
+                    onboarding_step=0,
+                )
+                user.set_unusable_password()
+                user.save()
+
+                from myapp.Models.Profile_models import CustomerProfile
+                CustomerProfile.objects.get_or_create(
+                    user=user,
+                    defaults={
+                        "full_name": user.full_name,
+                        "kyc_status": CustomerProfile.KYC_DRAFT,
+                    },
+                )
+
+                try:
+                    from myapp.Utils.auto_assign_payment_methods import assign_defaults_to_user
+                    assign_defaults_to_user(user, granted_by=None)
+                except Exception:
+                    pass
+
+                AuditLog.record(
+                    user=user,
+                    action="auth.signup_verified",
+                    target=user,
+                    metadata={"email": user.email, "via": "google_oauth"},
+                )
+
+                transaction.on_commit(
+                    lambda: notify_staff(
+                        subject=f"New customer signup (Google) — {user.full_name or user.email}",
+                        template="staff/new_signup",
+                        context={
+                            "customer_name": user.full_name or user.email,
+                            "customer_email": user.email,
+                            "phone": user.phone or "",
+                        },
+                        path="/kyc",
+                        reply_to=[user.email],
+                    )
+                )
+
+        # Generate JWT tokens
+        refresh = CustomTokenObtainPairSerializer.get_token(user)
+        access = refresh.access_token
+
+        # Build complete user payload matching CustomTokenObtainPairSerializer & MeView
+        from myapp.Utils.features import user_feature_map
+        from myapp.serializers.User_serializers import UserBriefSerializer
+        from myapp.Models.Profile_models import CustomerProfile
+
+        user_payload = UserBriefSerializer(user).data
+        user_payload["features"] = user_feature_map(user)
+
+        try:
+            profile = (
+                CustomerProfile.objects
+                .only("kyc_status", "kyc_objections")
+                .get(user=user)
+            )
+            user_payload["kyc_status"] = profile.kyc_status
+            objs = profile.kyc_objections or []
+            user_payload["kyc_objection_count"] = len(objs) if isinstance(objs, list) else 0
+        except CustomerProfile.DoesNotExist:
+            user_payload["kyc_status"] = None
+            user_payload["kyc_objections"] = []
+            user_payload["kyc_objection_count"] = 0
+
+        user_payload["is_vendor"] = False
+        user_payload["vendor"] = None
+        try:
+            from myapp.Models.InternalTx_models import Vendor
+            vendor = (
+                Vendor.objects
+                .only("id", "name", "portal_enabled", "is_active", "portal_user")
+                .get(portal_user=user, portal_enabled=True, is_active=True)
+            )
+            user_payload["is_vendor"] = True
+            user_payload["vendor"] = {"id": str(vendor.id), "name": vendor.name}
+        except Exception:
+            pass
+
+        if not is_new_user:
+            try:
+                AuditLog.record(
+                    user=user,
+                    action=AuditLog.ACTION_LOGIN,
+                    target=user,
+                    description="User logged in via Google OAuth",
+                    metadata={"ip": _client_ip(request)},
+                )
+            except Exception:
+                pass
+
+        return Response(
+            {
+                "access": str(access),
+                "refresh": str(refresh),
+                "access_token": str(access),
+                "refresh_token": str(refresh),
+                "token_type": "Bearer",
+                "signin_method": user.signin_method,
+                "user": user_payload,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class LogoutView(AsyncAPIView):
@@ -410,6 +630,7 @@ def _serialize_onboarding_data(request, user, profile=None):
         "pk_holder": primary_bank.holder_name if primary_bank else None,
         "pk_account": primary_bank.account_number if primary_bank else None,
         "pk_iban": primary_bank.iban if primary_bank else None,
+        "signin_method": user.signin_method,
     }
 
 
@@ -434,6 +655,7 @@ class OnboardingStepView(AsyncAPIView):
             "onboarding_step": user.onboarding_step,
             "goto": user.onboarding_step,
             "is_profile_complete": user.is_profile_complete,
+            "signin_method": user.signin_method,
             "data": data,
         })
 
@@ -541,6 +763,7 @@ class OnboardingStepView(AsyncAPIView):
         return Response({
             "onboarding_step": user.onboarding_step,
             "goto": user.onboarding_step,
+            "signin_method": user.signin_method,
             "data": data,
         })
 

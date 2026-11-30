@@ -62,6 +62,9 @@ class User(AbstractBaseUser, PermissionsMixin):
     profile_picture = models.ImageField(
         upload_to="avatars/", null=True, blank=True,
     )
+    google_id = models.CharField(
+        max_length=255, blank=True, null=True, unique=True, db_index=True,
+    )
 
     # customer onboarding — must complete profile before accessing dashboard
     is_profile_complete = models.BooleanField(default=False)
@@ -117,3 +120,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     @property
     def is_customer(self):
         return self.role == UserRole.CUSTOMER
+
+    @property
+    def signin_method(self):
+        return "google" if self.google_id else "email"
+
