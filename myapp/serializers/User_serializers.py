@@ -12,10 +12,13 @@ from myapp.Models.Auth_models import User, UserRole
 
 
 class UserBriefSerializer(serializers.ModelSerializer):
+    signin_method = serializers.CharField(read_only=True)
+
     class Meta:
         model = User
         fields = ["id", "email", "full_name", "role", "is_profile_complete",
-                  "onboarding_step", "email_verified", "verification_deadline"]
+                  "onboarding_step", "email_verified", "verification_deadline",
+                  "signin_method"]
         read_only_fields = fields
 
 
@@ -43,6 +46,7 @@ class UserSerializer(serializers.ModelSerializer):
     # `is_profile_complete` only says the wizard was finished — it stays
     # true after a rejection, so the UI needs the real review status.
     kyc_status = serializers.SerializerMethodField()
+    signin_method = serializers.CharField(read_only=True)
 
     class Meta:
         model = User
@@ -52,6 +56,7 @@ class UserSerializer(serializers.ModelSerializer):
             "is_profile_complete", "onboarding_step", "kyc_status",
             "profile_picture_url",
             "payments_pin_set",
+            "signin_method",
             "is_vendor", "vendor_name",
             "bank_accounts", "merchant_accounts",
             "created_at", "updated_at",
@@ -60,6 +65,7 @@ class UserSerializer(serializers.ModelSerializer):
             "id", "created_at", "updated_at", "is_profile_complete",
             "email_verified", "verification_deadline",
             "profile_picture_url", "payments_pin_set",
+            "signin_method",
             "is_vendor", "vendor_name",
             "bank_accounts", "merchant_accounts", "kyc_status",
         ]
@@ -517,4 +523,12 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             pass
 
         data["user"] = user_payload
+        data["signin_method"] = self.user.signin_method
         return data
+
+
+class GoogleAuthSerializer(serializers.Serializer):
+    """Payload for Google OAuth authentication (signup or login)."""
+    token = serializers.CharField(required=True, allow_blank=False, trim_whitespace=True)
+    totp_code = serializers.CharField(required=False, allow_null=True, allow_blank=True, default=None)
+

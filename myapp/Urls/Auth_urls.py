@@ -1,7 +1,7 @@
 """Authentication URLs."""
 from django.urls import path
 from myapp.Views.Auth_views import (
-    LoginView, RefreshView, LogoutView, MeView, ChangePasswordView,
+    LoginView, GoogleAuthView, RefreshView, LogoutView, MeView, ChangePasswordView,
     SignupRequestOTPView,
     ForgotPasswordRequestOTPView, ForgotPasswordResetView,
     OnboardingStepView,
@@ -13,6 +13,7 @@ from myapp.Views.Auth_views import (
 
 urlpatterns = [
     path("login/", LoginView.as_view(), name="auth-login"),
+    path("google/", GoogleAuthView.as_view(), name="auth-google"),
     path("refresh/", RefreshView.as_view(), name="auth-refresh"),
     path("logout/", LogoutView.as_view(), name="auth-logout"),
     path("me/", MeView.as_view(), name="auth-me"),
