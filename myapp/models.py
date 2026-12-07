@@ -21,7 +21,7 @@ from myapp.Models.Fee_models import CustomerFeeConfig
 from myapp.Models.Partner_models import Partner, PartnerShare, PartnerLedgerEntry
 from myapp.Models.Report_models import DailyReport, WeeklyReport, MonthlyReport
 from myapp.Models.Core_models import SystemSetting, Currency, PaymentMethod
-from myapp.Models.Audit_models import AuditLog
+from myapp.Models.Audit_models import AuditLog, ImpersonationSession
 from myapp.Models.Expense_models import Expense, ExpenseCategory, ExpenseDistribution
 from myapp.Models.EmailOTP_models import EmailOTP
 from myapp.Models.Invoicing_models import (
@@ -53,6 +53,7 @@ __all__ = [
     "DailyReport", "WeeklyReport", "MonthlyReport",
     "SystemSetting", "Currency", "PaymentMethod",
     "AuditLog",
+    "ImpersonationSession",
     "Expense", "ExpenseCategory", "ExpenseDistribution",
     "EmailOTP",
     "Client", "CustomerCompany", "CustomerAllowedPaymentMethod",

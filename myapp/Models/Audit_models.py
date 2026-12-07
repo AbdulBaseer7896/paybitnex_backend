@@ -121,3 +121,59 @@ class AuditLog(models.Model):
             if not kwargs["target_label"]:
                 kwargs["target_label"] = str(target)[:200]
         return await cls.objects.acreate(**kwargs)
+
+
+class ImpersonationSession(models.Model):
+    """
+    One row per "Login as user" session started by an admin.
+
+    Opened by ImpersonateView, closed when the impersonated session is
+    logged out (the "Back to admin" button or a normal logout). The
+    session id travels inside the impersonation JWTs as the `imp_sid`
+    claim, so the backend can always tell which session a token
+    belongs to. Emails are copied at start time so the record stays
+    readable even if a user is later renamed or deleted.
+    """
+    END_EXIT = "exit"
+    END_LOGOUT = "logout"
+    END_REASON_CHOICES = [
+        (END_EXIT, "Returned to admin"),
+        (END_LOGOUT, "Logged out"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    admin = models.ForeignKey(
+        "myapp.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="impersonations_started",
+    )
+    customer = models.ForeignKey(
+        "myapp.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="impersonations_received",
+    )
+    admin_email = models.EmailField(blank=True, default="")
+    customer_email = models.EmailField(blank=True, default="")
+
+    started_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    end_reason = models.CharField(
+        max_length=20, choices=END_REASON_CHOICES, blank=True, default="",
+    )
+
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        db_table = "impersonation_sessions"
+        ordering = ["-started_at"]
+        indexes = [
+            models.Index(fields=["admin", "-started_at"]),
+            models.Index(fields=["customer", "-started_at"]),
+        ]
+
+    def __str__(self):
+        state = "open" if self.ended_at is None else "closed"
+        return f"{self.admin_email} as {self.customer_email} ({state})"
+
+    @property
+    def is_open(self):
+        return self.ended_at is None

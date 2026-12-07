@@ -1,5 +1,6 @@
 """Auth views: JWT login, refresh, logout, whoami, change password,
 OTP-based signup, and OTP-based password reset."""
+import ipaddress
 import logging
 
 # pyrefly: ignore [missing-import]
@@ -15,6 +16,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.utils import timezone
 
 from django.core.cache import cache
 
@@ -23,7 +25,7 @@ from myapp.serializers.User_serializers import (
     GoogleAuthSerializer,
 )
 from myapp.Models.Auth_models import UserRole
-from myapp.Models.Audit_models import AuditLog
+from myapp.Models.Audit_models import AuditLog, ImpersonationSession
 from myapp.Models.EmailOTP_models import EmailOTP, OTPPurpose
 from myapp.Utils.async_helpers import async_is_valid
 from myapp.Utils.email_tasks import send_email_async
@@ -307,12 +309,14 @@ class LogoutView(AsyncAPIView):
     async def post(self, request):
         refresh = request.data.get("refresh")
         if refresh:
-            try:
-                token = RefreshToken(refresh)
-                if hasattr(token, "blacklist"):
-                    token.blacklist()
-            except Exception:
-                pass
+            # Parsing a refresh token checks the blacklist table, and
+            # blacklist() writes to it: both are SYNC ORM calls. Run in a
+            # worker thread. (Called directly here they raised
+            # SynchronousOnlyOperation, which was silently swallowed, so
+            # logout never actually blacklisted the token.)
+            await sync_to_async(_revoke_refresh_token)(
+                refresh, request.data.get("reason"),
+            )
 
         if request.user and request.user.is_authenticated:
             try:
@@ -1298,10 +1302,26 @@ class ImpersonateView(AsyncAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # One audit row per impersonation session. It is closed by
+        # LogoutView when the impersonated session ends.
+        session = await ImpersonationSession.objects.acreate(
+            admin=request.user,
+            customer=target,
+            admin_email=request.user.email or "",
+            customer_email=target.email or "",
+            ip_address=_valid_ip(_client_ip(request)),
+            user_agent=(request.META.get("HTTP_USER_AGENT") or "")[:300],
+        )
+
         # RefreshToken.for_user() writes a row to OutstandingToken
         # (a SYNC ORM call) — calling it straight from an async view
         # raises SynchronousOnlyOperation. Offload to a worker thread.
         refresh = await sync_to_async(RefreshToken.for_user)(target)
+        # Tag the tokens with the session. SimpleJWT copies custom
+        # claims into every access token and into rotated refresh
+        # tokens, so the tag survives token refreshes.
+        refresh["imp_sid"] = str(session.pk)
+        refresh["imp_by"] = str(request.user.pk)
         user_payload = await _build_me_response(target)
 
         # Audit — plain "log in" action with a description that says
@@ -1317,9 +1337,11 @@ class ImpersonateView(AsyncAPIView):
                 ),
                 metadata={
                     "impersonation": True,
+                    "impersonation_session": str(session.pk),
                     "admin_id": str(request.user.pk),
                     "target_id": str(target.pk),
                 },
+                ip=_valid_ip(_client_ip(request)),
             )
         except Exception:
             # Never block the impersonation because audit logging failed.
@@ -1330,6 +1352,44 @@ class ImpersonateView(AsyncAPIView):
                 "access": str(refresh.access_token),
                 "refresh": str(refresh),
                 "user": user_payload,
+                "impersonation_session": str(session.pk),
             },
             status=status.HTTP_200_OK,
         )
+
+
+def _revoke_refresh_token(refresh, reason=None):
+    """Blacklist a refresh token; if it belongs to an impersonation
+    session, close that session too. Never raises."""
+    try:
+        token = RefreshToken(refresh)
+    except Exception:
+        return  # invalid, expired or already blacklisted
+    imp_sid = token.get("imp_sid")
+    if imp_sid:
+        if reason not in (ImpersonationSession.END_EXIT,
+                          ImpersonationSession.END_LOGOUT):
+            reason = ImpersonationSession.END_LOGOUT
+        try:
+            ImpersonationSession.objects.filter(
+                pk=imp_sid, ended_at__isnull=True,
+            ).update(ended_at=timezone.now(), end_reason=reason)
+        except Exception:
+            logger.exception("Could not close impersonation session %s", imp_sid)
+    try:
+        if hasattr(token, "blacklist"):
+            token.blacklist()
+    except Exception:
+        logger.exception("Could not blacklist refresh token on logout")
+
+
+def _valid_ip(value):
+    """Return value if it is a real IP address, else None.
+
+    X-Forwarded-For is client-controlled; an invalid value must never
+    make the database insert (and so the impersonation) fail.
+    """
+    try:
+        return str(ipaddress.ip_address((value or "").strip()))
+    except ValueError:
+        return None
