@@ -184,6 +184,79 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
             company.save(update_fields=["is_primary", "updated_at"])
         return Response(self.get_serializer(company).data)
 
+    @action(detail=False, methods=["post"], url_path="default")
+    def default(self, request):
+        """Return the customer's default company, creating it from their
+        profile if they have none yet (item #27).
+
+        Lets a brand-new customer issue their first invoice without first
+        visiting Settings → My Companies. Idempotent:
+          - has companies → 200 with the primary (or first) one
+          - has none      → 201 with a new primary company built from
+                            the profile (name, email, phone, address)
+        The customer can edit or replace it later in Settings.
+        """
+        if not _is_customer(request):
+            return Response(
+                {"detail": "Only customers have companies."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        u = request.user
+        with dbtx.atomic():
+            # Lock the user row so two parallel requests can't both see
+            # "no companies" and create two defaults.
+            type(u).objects.select_for_update().filter(pk=u.pk).first()
+            existing = CustomerCompany.objects.filter(customer=u).order_by(
+                "-is_primary", "created_at",
+            ).first()
+            if existing:
+                return Response(
+                    self.get_serializer(existing).data,
+                    status=status.HTTP_200_OK,
+                )
+            obj = CustomerCompany.objects.create(
+                customer=u, is_primary=True, **_company_fields_from_profile(u),
+            )
+        AuditLog.record(
+            user=u, action=AuditLog.ACTION_CREATE, target=obj,
+            description=f"Default company created from profile: {obj.name}",
+        )
+        return Response(
+            self.get_serializer(obj).data, status=status.HTTP_201_CREATED,
+        )
+
+
+def _company_fields_from_profile(user):
+    """Letterhead fields for a default company, taken from the profile.
+
+    Falls back profile → user → email so `name` is never empty. Values are
+    trimmed to the model's max lengths.
+    """
+    try:
+        profile = user.profile
+    except Exception:
+        profile = None
+
+    def pick(*vals):
+        for v in vals:
+            v = (v or "").strip()
+            if v:
+                return v
+        return ""
+
+    name = pick(
+        getattr(profile, "full_name", ""), user.full_name,
+        (user.email or "").split("@")[0],
+    ) or "My company"
+    address = pick(getattr(profile, "address", ""))
+    return {
+        "name": name[:200],
+        "email": (user.email or "")[:254],
+        "phone": pick(getattr(profile, "phone", ""), user.phone)[:32],
+        "address_line1": address.replace("\n", ", ")[:200],
+        "city": pick(getattr(profile, "city", ""))[:100],
+    }
+
 
 # ──────────────────────────────────────────────────────────────────────
 #  Admin-facing endpoints: PaymentMethod config + per-customer access
