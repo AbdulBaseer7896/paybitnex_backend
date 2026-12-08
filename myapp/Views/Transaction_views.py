@@ -435,6 +435,108 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
             pass
         return qs
 
+    # ---- customer: CSV export of their own payments (item #70) ----------
+    # Same query string as the customer's payments list -> same rows, same
+    # order. Only customer-facing columns: no internal rate, spread profit,
+    # verifier or other-customer data.
+    CUSTOMER_STATUS_LABELS = {
+        # Same words the portal shows (frontend STATUS_LABELS).
+        TransactionStatus.SUBMITTED: "Submitted",
+        TransactionStatus.UNDER_REVIEW: "Under Processing",
+        TransactionStatus.VERIFIED: "Verified",
+        TransactionStatus.PKR_SENT: "PKR Sent",
+        TransactionStatus.COMPLETED: "Completed",
+        TransactionStatus.ON_HOLD: "On Hold",
+        TransactionStatus.REJECTED: "Rejected",
+    }
+
+    @action(
+        detail=False, methods=["get"],
+        permission_classes=[IsAuthenticated],
+        url_path="my-export.csv",
+    )
+    def my_export_csv(self, request):
+        """GET /transactions/payments/my-export.csv
+
+        A customer's own payments as CSV. Accepts exactly the list's
+        query params (?status=, ?currency=, ?payment_method=, ?search=,
+        ?amount_min=, ?amount_max=, ?date_from=, ?date_to=, ?date_by=,
+        ?ordering=) and returns the same rows in the same order.
+        """
+        import csv
+        from django.http import StreamingHttpResponse
+
+        if getattr(request.user, "role", None) != UserRole.CUSTOMER:
+            return Response(
+                {"detail": "This export is for customers. Staff use export.csv."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        qs = (
+            self.filter_queryset(self.get_queryset())
+            .prefetch_related(None)
+            .select_related("payment_method")
+        )
+
+        header = [
+            "Reference", "Date", "Submitted at",
+            "Sender name", "Sender company", "Payment method",
+            "Confirmation code", "Currency", "Amount",
+            "Exchange rate", "Rate status", "Fee %", "Fee", "Net (foreign)",
+            "Gross PKR", "Net PKR", "Status", "Verified at", "Completed at",
+        ]
+
+        def fmt_dt(value):
+            return timezone.localtime(value).strftime("%Y-%m-%d %H:%M") if value else ""
+
+        def fmt_d(value):
+            return value.strftime("%Y-%m-%d") if value else ""
+
+        def num(value):
+            return "" if value is None else str(value)
+
+        def row_for(tx):
+            if tx.exchange_rate is None:
+                rate_status = ""
+            else:
+                rate_status = "Provisional" if tx.is_rate_provisional else "Final"
+            return [
+                _csv_id(tx.reference),
+                fmt_d(tx.tx_date),
+                fmt_dt(tx.created_at),
+                _csv_text(tx.sender_name),
+                _csv_text(tx.sender_company),
+                _csv_text(tx.payment_method.label if tx.payment_method else ""),
+                _csv_id(tx.external_transaction_id),
+                tx.currency_id or "",
+                num(tx.amount),
+                num(tx.exchange_rate),
+                rate_status,
+                num(tx.fee_percentage),
+                num(tx.fee_amount_foreign),
+                num(tx.net_amount_foreign),
+                num(tx.gross_pkr),
+                num(tx.net_pkr),
+                self.CUSTOMER_STATUS_LABELS.get(tx.status, tx.status or ""),
+                fmt_dt(tx.verified_at),
+                fmt_dt(tx.completed_at),
+            ]
+
+        class _Echo:
+            def write(self, value):
+                return value
+
+        writer = csv.writer(_Echo())
+
+        def stream():
+            yield "﻿" + writer.writerow(header)
+            for tx in qs.iterator(chunk_size=500):
+                yield writer.writerow(row_for(tx))
+
+        filename = f"my-payments-{timezone.localdate().isoformat()}.csv"
+        resp = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
+        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return resp
+
     # ---- server-side summary for overview dashboard & customer portal ----
     @action(
         detail=False, methods=["get"],

@@ -1584,6 +1584,80 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             "void_count":       agg.get("void_count") or 0,
         })
 
+    @action(detail=False, methods=["get"], url_path="export.csv")
+    def export_csv(self, request):
+        """GET /invoicing/invoices/export.csv  (item #70)
+
+        The customer's invoices as CSV, with exactly the list's filters
+        (?date_from=, ?date_to=, ?client=, ?company=, ?payment_method=,
+        ?status=, ?search=), so the rows match the list and the totals
+        match /invoices/stats/ for the same query string. Void invoices are
+        included with status "Void" (stats leave them out of the totals).
+        Client / company names come from the invoice's own snapshot, i.e.
+        what was printed on it.
+        """
+        import csv
+        from django.http import StreamingHttpResponse
+        from myapp.Views.Transaction_views import _csv_text, _csv_id
+
+        if not _is_customer(request):
+            return Response({"detail": "Only customers have invoices."},
+                            status=status.HTTP_403_FORBIDDEN)
+        qs = self.get_queryset().select_related("payment_method").prefetch_related(None)
+        labels = dict(InvoiceStatus.CHOICES)
+        header = [
+            "Invoice number", "Issue date", "Due date",
+            "Client", "Client company", "Client email", "Issued by (company)",
+            "Status", "Currency", "Subtotal", "Tax %", "Tax", "Total",
+            "Payment method", "Sent at", "Paid at",
+        ]
+
+        def fmt_dt(value):
+            return timezone.localtime(value).strftime("%Y-%m-%d %H:%M") if value else ""
+
+        def fmt_d(value):
+            return value.isoformat() if value else ""
+
+        def row_for(inv):
+            client = inv.client_snapshot or {}
+            company = inv.company_snapshot or {}
+            method = (inv.payment_method_snapshot or {}).get("label") or (
+                inv.payment_method.label if inv.payment_method else "")
+            return [
+                _csv_id(inv.number),
+                fmt_d(inv.issue_date),
+                fmt_d(inv.due_date),
+                _csv_text(client.get("name", "")),
+                _csv_text(client.get("company_name", "")),
+                _csv_text(client.get("email", "")),
+                _csv_text(company.get("name", "")),
+                labels.get(inv.status, inv.status),
+                inv.currency_code,
+                str(inv.subtotal),
+                str(inv.tax_percent),
+                str(inv.tax_amount),
+                str(inv.total),
+                _csv_text(method),
+                fmt_dt(inv.sent_to_client_at),
+                fmt_dt(inv.paid_at),
+            ]
+
+        class _Echo:
+            def write(self, value):
+                return value
+
+        writer = csv.writer(_Echo())
+
+        def stream():
+            yield "﻿" + writer.writerow(header)
+            for inv in qs.iterator(chunk_size=500):
+                yield writer.writerow(row_for(inv))
+
+        filename = f"my-invoices-{timezone.localdate().isoformat()}.csv"
+        resp = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
+        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return resp
+
     def _send_emails(self, invoice):
         """Send PDF + share link to client and BCC the customer."""
         from myapp.Utils.email_tasks import send_email_async
