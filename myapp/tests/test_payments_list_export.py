@@ -139,14 +139,63 @@ class PaymentsListExportTests(APITestCase):
         self.assertEqual(row["Sender company"], "'+cmd")
         self.assertEqual(row["External tx ID"], '="0012345678901234"')
 
-    def test_export_without_stale_flag_keeps_old_behaviour(self):
-        # The per-customer page calls the export without include_stale;
-        # it must still get every row (as before this change).
+    def test_export_defaults_match_list(self):
+        # Same query string, no flags: the CSV must give the same rows in
+        # the same order as the list (stale rows hidden in both, newest
+        # submission first in both). Nothing is sorted before comparing.
+        IncomingPayment.objects.create(
+            reference="PX-STALE", customer=self.customer, payment_method=self.zelle,
+            sender_company="Acme", currency_id="USD", amount=Decimal("10.00"),
+            status="pkr_sent", is_stale=True, occurred_on=date(2026, 11, 2),
+            screenshot_transaction="proofs/txn/x.png",
+        )
         self._as(self.admin)
-        resp = self.client.get(EXPORT)
-        raw = b"".join(resp.streaming_content).decode("utf-8")
-        rows = list(csv.reader(io.StringIO(raw.lstrip("\ufeff"))))[1:]
-        self.assertEqual(len(rows), 5)
+        for params in ({}, {"include_stale": "true"}, {"ordering": "amount"},
+                       {"payment_method": "zelle"}):
+            resp = self.client.get(LIST, {**params, "page_size": 100})
+            listed = [r["reference"] for r in resp.json()["results"]]
+            resp = self.client.get(EXPORT, params)
+            raw = b"".join(resp.streaming_content).decode("utf-8")
+            exported = [r[0] for r in
+                        list(csv.reader(io.StringIO(raw.lstrip("\ufeff"))))[1:]]
+            self.assertEqual(exported, listed, params)
+            self.assertEqual("PX-STALE" in exported,
+                             params.get("include_stale") == "true", params)
+
+    def test_numeric_search_respects_other_filters(self):
+        # Another customer with a payment of the same amount (100.00).
+        other = User.objects.create_user(
+            email="other@example.com", password="Pass12345!",
+            role=UserRole.CUSTOMER, full_name="Olly Other", is_active=True,
+        )
+        IncomingPayment.objects.create(
+            reference="PX-OTHER", customer=other, payment_method=self.zelle,
+            sender_company="Acme", currency_id="USD", amount=Decimal("100.00"),
+            status="submitted", occurred_on=date(2026, 11, 3),
+            screenshot_transaction="proofs/txn/x.png",
+        )
+        self._as(self.admin)
+        scoped = {"customer": str(self.customer.pk), "search": "100"}
+        self.assertEqual(self._refs(**scoped), ["PX-1"])
+        _, rows = self._csv(**scoped)
+        self.assertEqual([r[0] for r in rows], ["PX-1"])
+        # Status / currency / exact amount still apply to numeric matches.
+        self.assertEqual(self._refs(search="100", status="verified"), [])
+        self.assertEqual(self._refs(search="100", currency="EUR"), [])
+        self.assertEqual(self._refs(search="100", amount="250.00"), [])
+        # Unscoped numeric search still finds both customers' payments.
+        self.assertEqual(self._refs(search="100"), ["PX-1", "PX-OTHER"])
+
+    def test_non_finite_numbers_are_ignored(self):
+        self._as(self.admin)
+        for params in ({"amount_min": "NaN"}, {"amount_max": "Infinity"},
+                       {"amount_min": "-inf"}, {"search": "NaN"},
+                       {"search": "Infinity"}):
+            resp = self.client.get(LIST, {**params, "include_stale": "true"})
+            self.assertEqual(resp.status_code, status.HTTP_200_OK, params)
+            resp = self.client.get(EXPORT, {**params, "include_stale": "true"})
+            self.assertEqual(resp.status_code, status.HTTP_200_OK, params)
+        self.assertEqual(len(self._refs(amount_min="NaN")), 5)
 
     def test_accountant_can_export(self):
         self._as(self.accountant)

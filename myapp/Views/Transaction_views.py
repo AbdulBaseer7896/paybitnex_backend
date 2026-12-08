@@ -341,13 +341,10 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
 
         p = self.request.query_params
         only_stale = p.get("only_stale") in ("1", "true", "True", "yes")
-        # The CSV export has always included stale rows (the per-customer
-        # page doesn't send the flag), so it defaults to include; a caller
-        # can still pass include_stale=false to match a list without them.
-        stale_default = "true" if self.action == "export_csv" else ""
-        include_stale = (
-            p.get("include_stale", stale_default) in ("1", "true", "True", "yes")
-        )
+        # Same default for the list and the CSV export (stale rows hidden),
+        # so one query string always gives the same rows in both. Callers
+        # that want stale rows pass ?include_stale=true explicitly.
+        include_stale = p.get("include_stale") in ("1", "true", "True", "yes")
 
         from myapp.Utils.stale_payment_tasks import _resolve_threshold_minutes
         minutes = _resolve_threshold_minutes()
@@ -374,7 +371,6 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         Invalid values are ignored, like the date filter. status, currency
         and customer are handled by `filterset_fields`.
         """
-        from decimal import Decimal, InvalidOperation
         qs = self._apply_date_filter(qs)
         p = self.request.query_params
         method = (p.get("payment_method") or "").strip()
@@ -384,26 +380,33 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
             raw = (p.get(key) or "").strip().replace(",", "")
             if not raw:
                 continue
-            try:
-                qs = qs.filter(**{lookup: Decimal(raw)})
-            except (InvalidOperation, ValueError):
-                pass
+            value = _finite_decimal(raw)
+            if value is not None:
+                qs = qs.filter(**{lookup: value})
         return qs
 
     def filter_queryset(self, queryset):
         qs = super().filter_queryset(queryset)
         search = (self.request.query_params.get("search") or "").strip()
         if search:
-            from decimal import Decimal, InvalidOperation
             from django.db.models import Q
+            from rest_framework.filters import OrderingFilter, SearchFilter
             clean = search.lstrip("$€£¥").replace(",", "").strip()
-            try:
-                val = Decimal(clean)
-                qs = qs | queryset.filter(
+            val = _finite_decimal(clean)
+            if val is not None:
+                # Numeric search also matches exact amounts. That extra
+                # branch must carry every other filter too (customer,
+                # status, currency, amount, ...): run all filter backends
+                # except search + ordering on it, so it can never add a
+                # row the rest of the query string excludes.
+                scoped = queryset
+                for backend in self.filter_backends:
+                    if issubclass(backend, (SearchFilter, OrderingFilter)):
+                        continue
+                    scoped = backend().filter_queryset(self.request, scoped, self)
+                qs = qs | scoped.filter(
                     Q(amount=val) | Q(net_pkr=val) | Q(amount_str__icontains=clean) | Q(net_pkr_str__icontains=clean)
                 )
-            except (InvalidOperation, ValueError):
-                pass
         return qs
 
     def _apply_date_filter(self, qs):
@@ -590,6 +593,8 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         filters): ?customer=, ?status=, ?currency=, ?payment_method=,
         ?amount_min=, ?amount_max=, ?date_from=, ?date_to=, ?date_by=,
         ?search=, ?include_stale= / ?only_stale=, ?ordering=.
+        Defaults are the list's: stale rows excluded, newest submission
+        first. Pass ?include_stale=true / ?ordering= to change them.
         Admin / accountant only.
 
         Cells that come from user input are made safe for spreadsheets:
@@ -606,8 +611,8 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         from django.http import StreamingHttpResponse
 
         # Exactly the list's queryset: same stale handling, filters,
-        # search and ordering. The heavy prefetches used by the list
-        # serializer are not needed for the CSV.
+        # search, ordering and defaults (no export-only defaults). The
+        # heavy prefetches used by the list serializer are not needed.
         qs = (
             self.filter_queryset(self.get_queryset())
             .prefetch_related(None)
@@ -616,8 +621,6 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
                 "verified_by", "handled_by",
             )
         )
-        if not request.query_params.get("ordering"):
-            qs = qs.order_by("-tx_date", "-created_at")
 
         header = [
             "Reference",
@@ -2085,3 +2088,17 @@ def _csv_id(value):
     if len(text) >= 8 and re.fullmatch(r"\+?[0-9][0-9 \-]*", text):
         return '="' + text + '"'
     return _csv_text(text)
+
+
+def _finite_decimal(raw):
+    """Parse a user-supplied number; None if it isn't a finite decimal.
+
+    Decimal() also accepts "NaN" and "Infinity", which Django then rejects
+    with an uncaught ValidationError (HTTP 500) when used in a filter.
+    """
+    from decimal import Decimal, InvalidOperation
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return value if value.is_finite() else None

@@ -1,4 +1,6 @@
 """Item #64: impersonation sessions are recorded and closed."""
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.urls import reverse
@@ -42,7 +44,9 @@ class ImpersonationSessionTests(APITestCase):
         return self.client.post(url, **extra)
 
     def test_start_creates_open_session_and_tags_tokens(self):
-        resp = self._impersonate(HTTP_X_FORWARDED_FOR="203.0.113.7, 10.0.0.1")
+        # Behind our Nginx (peer = 127.0.0.1) the real client is the
+        # right-most address; "203.0.113.7" was typed by the client.
+        resp = self._impersonate(HTTP_X_FORWARDED_FOR="203.0.113.7, 198.51.100.20")
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         data = resp.json()
 
@@ -52,7 +56,7 @@ class ImpersonationSessionTests(APITestCase):
         self.assertEqual(session.customer, self.customer)
         self.assertEqual(session.admin_email, "admin@example.com")
         self.assertEqual(session.customer_email, "customer@example.com")
-        self.assertEqual(session.ip_address, "203.0.113.7")
+        self.assertEqual(session.ip_address, "198.51.100.20")
         self.assertIsNone(session.ended_at)
 
         # Both tokens carry the session id and still belong to the customer.
@@ -133,3 +137,66 @@ class ImpersonationSessionTests(APITestCase):
             reverse("auth-impersonate", args=[str(self.admin.pk)]))
         self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
         self.assertFalse(ImpersonationSession.objects.exists())
+
+    # ── review fixes (PR #14) ─────────────────────────────────────
+    def test_forwarded_header_ignored_without_trusted_proxy(self):
+        # Request not coming through a trusted proxy: X-Forwarded-For is
+        # not believed at all; the TCP peer address is recorded.
+        self._impersonate(REMOTE_ADDR="198.51.100.9",
+                          HTTP_X_FORWARDED_FOR="203.0.113.7")
+        self.assertEqual(ImpersonationSession.objects.get().ip_address, "198.51.100.9")
+
+    def _logout(self, access=None, **body):
+        if access:
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        else:
+            self.client.credentials()
+        return self.client.post(reverse("auth-logout"), body, format="json")
+
+    def test_logout_without_refresh_closes_session_via_access_token(self):
+        data = self._impersonate().json()
+        resp = self._logout(access=data["access"], reason="exit")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        session = ImpersonationSession.objects.get()
+        self.assertIsNotNone(session.ended_at)
+        self.assertEqual(session.end_reason, ImpersonationSession.END_EXIT)
+
+    def test_logout_with_rotated_refresh_closes_session_via_access_token(self):
+        data = self._impersonate().json()
+        self.client.credentials()
+        rotated = self.client.post(reverse("auth-refresh"),
+                                   {"refresh": data["refresh"]}, format="json").json()
+        # The old refresh token is now blacklisted (rotation).
+        resp = self._logout(access=rotated["access"], refresh=data["refresh"])
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertIsNotNone(ImpersonationSession.objects.get().ended_at)
+
+    def test_access_claim_only_closes_own_session(self):
+        self._impersonate()
+        session = ImpersonationSession.objects.get()
+        # A token for a different user carrying this session id.
+        stranger = User.objects.create_user(
+            email="stranger@example.com", password="Pass12345!",
+            role=UserRole.CUSTOMER, is_active=True,
+        )
+        forged = RefreshToken.for_user(stranger).access_token
+        forged["imp_sid"] = str(session.pk)
+        self._logout(access=str(forged))
+        session.refresh_from_db()
+        self.assertIsNone(session.ended_at)
+
+    def test_close_and_blacklist_are_saved_together(self):
+        data = self._impersonate().json()
+        with mock.patch.object(RefreshToken, "blacklist",
+                               side_effect=RuntimeError("db down")):
+            resp = self._logout(refresh=data["refresh"], reason="exit")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        # Blacklisting failed, so closing the session was rolled back too.
+        self.assertIsNone(ImpersonationSession.objects.get().ended_at)
+
+        # A retry with the same refresh token now does both.
+        self._logout(refresh=data["refresh"], reason="exit")
+        self.assertIsNotNone(ImpersonationSession.objects.get().ended_at)
+        resp = self.client.post(reverse("auth-refresh"),
+                                {"refresh": data["refresh"]}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)

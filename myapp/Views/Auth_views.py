@@ -308,7 +308,18 @@ class LogoutView(AsyncAPIView):
 
     async def post(self, request):
         refresh = request.data.get("refresh")
-        if refresh:
+        # Impersonation session id from the VERIFIED access token (set by
+        # JWTAuthentication). Used to close the audit row even when the
+        # refresh token is missing, expired or already rotated.
+        access_sid = None
+        user_id = None
+        if request.user and request.user.is_authenticated:
+            user_id = request.user.pk
+            try:
+                access_sid = request.auth.get("imp_sid") if request.auth else None
+            except Exception:
+                access_sid = None
+        if refresh or access_sid:
             # Parsing a refresh token checks the blacklist table, and
             # blacklist() writes to it: both are SYNC ORM calls. Run in a
             # worker thread. (Called directly here they raised
@@ -316,6 +327,7 @@ class LogoutView(AsyncAPIView):
             # logout never actually blacklisted the token.)
             await sync_to_async(_revoke_refresh_token)(
                 refresh, request.data.get("reason"),
+                access_sid=access_sid, user_id=user_id,
             )
 
         if request.user and request.user.is_authenticated:
@@ -1309,7 +1321,7 @@ class ImpersonateView(AsyncAPIView):
             customer=target,
             admin_email=request.user.email or "",
             customer_email=target.email or "",
-            ip_address=_valid_ip(_client_ip(request)),
+            ip_address=_audit_client_ip(request),
             user_agent=(request.META.get("HTTP_USER_AGENT") or "")[:300],
         )
 
@@ -1341,7 +1353,7 @@ class ImpersonateView(AsyncAPIView):
                     "admin_id": str(request.user.pk),
                     "target_id": str(target.pk),
                 },
-                ip=_valid_ip(_client_ip(request)),
+                ip=_audit_client_ip(request),
             )
         except Exception:
             # Never block the impersonation because audit logging failed.
@@ -1358,29 +1370,94 @@ class ImpersonateView(AsyncAPIView):
         )
 
 
-def _revoke_refresh_token(refresh, reason=None):
-    """Blacklist a refresh token; if it belongs to an impersonation
-    session, close that session too. Never raises."""
-    try:
-        token = RefreshToken(refresh)
-    except Exception:
-        return  # invalid, expired or already blacklisted
-    imp_sid = token.get("imp_sid")
-    if imp_sid:
-        if reason not in (ImpersonationSession.END_EXIT,
-                          ImpersonationSession.END_LOGOUT):
-            reason = ImpersonationSession.END_LOGOUT
+def _revoke_refresh_token(refresh, reason=None, access_sid=None, user_id=None):
+    """Blacklist a refresh token and close the impersonation session it
+    belongs to. Never raises.
+
+    The session is found from the refresh token's `imp_sid` claim, or,
+    when the refresh token is missing / expired / already rotated, from
+    the verified access token's claim (`access_sid`, only for a session
+    whose customer is the logged-in user `user_id`).
+
+    Closing the session and blacklisting the token happen in ONE
+    transaction: either both are saved or neither is, so a retry with
+    the same refresh token can still close the session.
+    """
+    import uuid
+    from django.db.models import Q
+
+    token = None
+    if refresh:
         try:
-            ImpersonationSession.objects.filter(
-                pk=imp_sid, ended_at__isnull=True,
-            ).update(ended_at=timezone.now(), end_reason=reason)
+            token = RefreshToken(refresh)
         except Exception:
-            logger.exception("Could not close impersonation session %s", imp_sid)
+            token = None  # invalid, expired or already blacklisted
+
+    def _uuid(value):
+        try:
+            return uuid.UUID(str(value)) if value else None
+        except ValueError:
+            return None
+
+    sessions = Q(pk__in=[])
+    refresh_sid = _uuid(token.get("imp_sid")) if token is not None else None
+    if refresh_sid:
+        sessions |= Q(pk=refresh_sid)
+    access_sid = _uuid(access_sid)
+    if access_sid and user_id is not None:
+        sessions |= Q(pk=access_sid, customer_id=user_id)
+
+    if token is None and not access_sid:
+        return
+
+    if reason not in (ImpersonationSession.END_EXIT,
+                      ImpersonationSession.END_LOGOUT):
+        reason = ImpersonationSession.END_LOGOUT
     try:
-        if hasattr(token, "blacklist"):
-            token.blacklist()
+        with transaction.atomic():
+            if refresh_sid or access_sid:
+                ImpersonationSession.objects.filter(
+                    sessions, ended_at__isnull=True,
+                ).update(ended_at=timezone.now(), end_reason=reason)
+            if token is not None and hasattr(token, "blacklist"):
+                token.blacklist()
     except Exception:
-        logger.exception("Could not blacklist refresh token on logout")
+        logger.exception("Could not revoke refresh token / close "
+                         "impersonation session on logout")
+
+
+def _audit_client_ip(request):
+    """Client IP for audit records, resolved at the trusted proxy boundary.
+
+    X-Forwarded-For is only believed when the request comes from a
+    trusted proxy (loopback / unix socket, plus settings.TRUSTED_PROXY_IPS
+    if set). Our Nginx config appends the real peer address to the RIGHT
+    of whatever the client sent ($proxy_add_x_forwarded_for), so the
+    header is read from the right, skipping trusted proxies; the first
+    other address is the client. Anything the client wrote further left
+    is ignored. Returns None if no valid address is found.
+    """
+    from django.conf import settings as dj_settings
+    extra = {str(x).strip() for x in
+             getattr(dj_settings, "TRUSTED_PROXY_IPS", ()) or ()}
+
+    def trusted(ip):
+        if not ip:
+            return True  # unix-socket peer (gunicorn behind Nginx)
+        try:
+            return ipaddress.ip_address(ip).is_loopback or ip in extra
+        except ValueError:
+            return False
+
+    remote = (request.META.get("REMOTE_ADDR") or "").strip()
+    if not trusted(remote):
+        return _valid_ip(remote)
+    hops = [h.strip() for h in
+            request.META.get("HTTP_X_FORWARDED_FOR", "").split(",") if h.strip()]
+    for hop in reversed(hops):
+        if not trusted(hop):
+            return _valid_ip(hop)
+    return _valid_ip(remote)
 
 
 def _valid_ip(value):

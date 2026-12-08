@@ -126,6 +126,7 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
         # First company created is primary by default. Respect explicit
         # is_primary=True and demote all others.
         u = self.request.user
+        _lock_company_owner(u)
         make_primary = serializer.validated_data.get("is_primary", False)
         if not CustomerCompany.objects.filter(customer=u).exists():
             make_primary = True
@@ -144,6 +145,7 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
         u = self.request.user
         new_primary = serializer.validated_data.get("is_primary", None)
         if new_primary is True:
+            _lock_company_owner(u)
             CustomerCompany.objects.filter(
                 customer=u, is_primary=True,
             ).exclude(pk=serializer.instance.pk).update(is_primary=False)
@@ -153,8 +155,10 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
             description=f"Company updated: {obj.name}",
         )
 
+    @dbtx.atomic
     def perform_destroy(self, instance):
         u = self.request.user
+        _lock_company_owner(u)
         was_primary = instance.is_primary
         name = instance.name
         instance.delete()
@@ -177,6 +181,7 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
         """Quick-action endpoint to mark a company as primary."""
         company = self.get_object()
         with dbtx.atomic():
+            _lock_company_owner(request.user)
             CustomerCompany.objects.filter(
                 customer=request.user, is_primary=True,
             ).exclude(pk=company.pk).update(is_primary=False)
@@ -203,9 +208,9 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
             )
         u = request.user
         with dbtx.atomic():
-            # Lock the user row so two parallel requests can't both see
-            # "no companies" and create two defaults.
-            type(u).objects.select_for_update().filter(pk=u.pk).first()
+            # Same lock as every other company write, so this and a
+            # parallel create can't both see "no companies".
+            _lock_company_owner(u)
             existing = CustomerCompany.objects.filter(customer=u).order_by(
                 "-is_primary", "created_at",
             ).first()
@@ -224,6 +229,18 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
         return Response(
             self.get_serializer(obj).data, status=status.HTTP_201_CREATED,
         )
+
+
+def _lock_company_owner(user):
+    """Lock the customer's user row for the rest of the transaction.
+
+    Every company write that checks or changes `is_primary` (create,
+    update to primary, delete, make-primary, default) takes this lock
+    first, so parallel requests for one customer run one after another
+    and can't leave two primary companies (or two "first" companies).
+    Must be called inside a transaction.
+    """
+    type(user).objects.select_for_update().filter(pk=user.pk).first()
 
 
 def _company_fields_from_profile(user):
