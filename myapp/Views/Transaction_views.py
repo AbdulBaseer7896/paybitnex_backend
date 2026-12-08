@@ -36,7 +36,7 @@ from myapp.Models.Transaction_models import (
 )
 from myapp.serializers.Transaction_serializers import (
     IncomingPaymentSerializer, IncomingPaymentDashboardSerializer,
-    IncomingPaymentCreateSerializer,
+    IncomingPaymentCreateSerializer, IncomingPaymentCustomerUpdateSerializer,
     AccountantApplySerializer, OutgoingTransferCreateSerializer,
     OutgoingTransferSerializer, StatusUpdateSerializer,
     PaymentVerifySerializer,
@@ -727,6 +727,178 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         )
         resp["Content-Disposition"] = f'attachment; filename="{filename}"'
         return resp
+
+    # ---- edit / delete (item #23) ----------------------------------------
+    # Customers may change or delete their own payment only before it is
+    # cleared (verified). Everyone (customer and staff) must give a reason,
+    # and every change or delete is written to the audit log. Staff are not
+    # status-locked here (pending a decision); they still need a reason.
+    CUSTOMER_CHANGEABLE_STATUSES = (
+        TransactionStatus.SUBMITTED, TransactionStatus.UNDER_REVIEW,
+    )
+    CHANGE_REASON_MAX = 500
+
+    def _change_reason(self, request):
+        """The required `reason` (JSON/form body, or ?reason= for DELETE)."""
+        raw = None
+        if hasattr(request.data, "get"):
+            raw = request.data.get("reason")
+        if raw in (None, ""):
+            raw = request.query_params.get("reason")
+        reason = str(raw or "").strip()
+        if not reason:
+            raise ValidationError(
+                {"reason": ["A reason is required to edit or delete a payment."]}
+            )
+        if len(reason) > self.CHANGE_REASON_MAX:
+            raise ValidationError(
+                {"reason": [f"Keep the reason under {self.CHANGE_REASON_MAX} characters."]}
+            )
+        return reason
+
+    def _customer_locked(self, request, payment):
+        """400 response if a customer may no longer change this payment."""
+        if getattr(request.user, "role", None) != UserRole.CUSTOMER:
+            return None
+        if payment.status in self.CUSTOMER_CHANGEABLE_STATUSES:
+            return None
+        return Response(
+            {"detail": (
+                "This payment has been verified and can no longer be edited "
+                "or deleted. Please contact support if something is wrong."
+            ), "status": payment.status},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    @staticmethod
+    def _audit_snapshot(payment):
+        """Plain, JSON-friendly copy of the payment's own columns."""
+        out = {}
+        for f in payment._meta.concrete_fields:
+            value = getattr(payment, f.attname)
+            if hasattr(value, "name") and not isinstance(value, str):
+                value = value.name or None          # file fields -> stored path
+            out[f.attname] = None if value is None else str(value)
+        return out
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        if not hasattr(request.data, "keys"):
+            raise ValidationError({"detail": "Send the changes as an object."})
+        payment = self.get_object()
+        locked = self._customer_locked(request, payment)
+        if locked:
+            return locked
+        reason = self._change_reason(request)
+        is_customer = getattr(request.user, "role", None) == UserRole.CUSTOMER
+
+        if is_customer:
+            allowed = set(IncomingPaymentCustomerUpdateSerializer.Meta.fields)
+            sent = {k for k in request.data.keys() if k != "reason"}
+            blocked = sorted(sent - allowed)
+            if blocked:
+                return Response(
+                    {"detail": "These fields can't be changed: " + ", ".join(blocked),
+                     "fields": blocked},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            # Amount / currency drive the fee and PKR figures. Once real
+            # (non-provisional) figures are on the payment, they're fixed.
+            touches_money = bool({"amount", "currency"} & sent)
+            has_real_figures = (
+                payment.fee_percentage is not None
+                or (payment.exchange_rate is not None and not payment.is_rate_provisional)
+            )
+            if touches_money and has_real_figures:
+                return Response(
+                    {"detail": "The amount and currency can't be changed after "
+                               "the rate and fee have been applied."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            serializer = IncomingPaymentCustomerUpdateSerializer(
+                payment, data=request.data, partial=partial,
+                context=self.get_serializer_context(),
+            )
+        else:
+            serializer = self.get_serializer(payment, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+
+        before = self._audit_snapshot(payment)
+        old_currency = payment.currency_id
+        with dbtx.atomic():
+            payment = serializer.save()
+            # Keep the placeholder PKR figure in step with a new amount /
+            # currency (never touches a real, human-entered rate).
+            if is_customer and payment.is_rate_provisional:
+                if payment.currency_id != old_currency:
+                    payment.exchange_rate = None
+                    payment.gross_pkr = None
+                    payment.is_rate_provisional = False
+                    apply_default_rate(payment)
+                elif payment.exchange_rate is not None:
+                    payment.gross_pkr = (
+                        Decimal(str(payment.amount)) * payment.exchange_rate
+                    ).quantize(Decimal("0.01"))
+                payment.save(update_fields=[
+                    "exchange_rate", "gross_pkr", "is_rate_provisional", "updated_at",
+                ])
+            after = self._audit_snapshot(payment)
+            changed = sorted(
+                k for k in after if k != "updated_at" and after[k] != before.get(k)
+            )
+            AuditLog.record(
+                user=request.user, action=AuditLog.ACTION_UPDATE, target=payment,
+                description=(f"Payment {payment.reference} edited "
+                             f"({', '.join(changed) or 'no changes'}). Reason: {reason}"),
+                before={k: before.get(k) for k in changed},
+                after={k: after[k] for k in changed},
+                metadata={"reason": reason, "reference": payment.reference,
+                          "changed_fields": changed, "status": payment.status},
+                ip=_audit_ip(request),
+                ua=(request.META.get("HTTP_USER_AGENT") or "")[:300],
+            )
+        return Response(
+            IncomingPaymentSerializer(payment, context=self.get_serializer_context()).data,
+        )
+
+    def partial_update(self, request, *args, **kwargs):
+        kwargs["partial"] = True
+        return self.update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        from django.db.models import ProtectedError
+        payment = self.get_object()
+        locked = self._customer_locked(request, payment)
+        if locked:
+            return locked
+        reason = self._change_reason(request)
+        snapshot = {
+            "reference": payment.reference,
+            "customer": str(payment.customer_id),
+            "amount": str(payment.amount),
+            "currency": payment.currency_id,
+            "status": payment.status,
+            "payment_method": payment.payment_method_id,
+            "external_transaction_id": payment.external_transaction_id,
+        }
+        try:
+            with dbtx.atomic():
+                AuditLog.record(
+                    user=request.user, action=AuditLog.ACTION_DELETE, target=payment,
+                    description=f"Payment {payment.reference} deleted. Reason: {reason}",
+                    before=snapshot,
+                    metadata={"reason": reason, "reference": payment.reference},
+                    ip=_audit_ip(request),
+                    ua=(request.META.get("HTTP_USER_AGENT") or "")[:300],
+                )
+                payment.delete()
+        except ProtectedError:
+            return Response(
+                {"detail": "This payment is linked to other records (for example a "
+                           "PKR transfer) and can't be deleted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     # ---- customer submit ----
     def create(self, request, *args, **kwargs):
@@ -2102,3 +2274,12 @@ def _finite_decimal(raw):
     except (InvalidOperation, ValueError, TypeError):
         return None
     return value if value.is_finite() else None
+
+
+def _audit_ip(request):
+    """Trusted-proxy-aware client IP for audit entries (see Auth_views)."""
+    try:
+        from myapp.Views.Auth_views import _audit_client_ip
+        return _audit_client_ip(request)
+    except Exception:
+        return None

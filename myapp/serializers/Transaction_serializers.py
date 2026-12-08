@@ -138,6 +138,28 @@ class IncomingPaymentCreateSerializer(serializers.ModelSerializer):
         return value
 
 
+class IncomingPaymentCustomerUpdateSerializer(IncomingPaymentCreateSerializer):
+    """A customer editing their own payment (item #23).
+
+    Same fields and checks as creating one (approved payment method,
+    unique confirmation code, file types, sender company). The only
+    difference: on a partial edit that doesn't send `currency`, the
+    payment keeps its current currency instead of falling back to USD.
+    """
+    payment_method = serializers.SlugRelatedField(
+        slug_field="code",
+        queryset=PaymentMethod.objects.filter(is_active=True),
+        required=False,
+    )
+
+    def validate(self, attrs):
+        keep_currency = self.instance is not None and "currency" not in attrs
+        attrs = super().validate(attrs)
+        if keep_currency:
+            attrs["currency"] = self.instance.currency
+        return attrs
+
+
 class TransactionStatusHistorySerializer(serializers.ModelSerializer):
     changed_by_email = serializers.CharField(source="changed_by.email", read_only=True)
     changed_by_name = serializers.CharField(source="changed_by.full_name", read_only=True)
