@@ -72,6 +72,27 @@ def _cloudinary_attachment_url(url, filename):
     return url.replace("/upload/", f"/upload/fl_attachment:{safe}/", 1)
 
 
+def _required_text(*names):
+    """extra_kwargs that make text fields required and non-blank.
+
+    The model columns stay blank=True (no migration, old rows untouched);
+    the API is where the rule is enforced. On PATCH, DRF skips `required`,
+    so a partial update may leave a field out but can never blank it.
+    """
+    return {n: {"required": True, "allow_blank": False} for n in names}
+
+
+# Client: everything except company_name (and the private notes) is required.
+CLIENT_REQUIRED_FIELDS = ("name", "email", "phone", "address")
+
+# Company letterhead: everything except website, address_line2, tax_id, logo,
+# invoice_number_prefix and invoice_link_expiry_days is required.
+COMPANY_REQUIRED_FIELDS = (
+    "name", "email", "phone",
+    "address_line1", "city", "state", "postal_code", "country",
+)
+
+
 class ClientSerializer(serializers.ModelSerializer):
     class Meta:
         model = Client
@@ -83,6 +104,7 @@ class ClientSerializer(serializers.ModelSerializer):
             "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+        extra_kwargs = _required_text(*CLIENT_REQUIRED_FIELDS)
 
 
 class CustomerCompanySerializer(serializers.ModelSerializer):
@@ -117,6 +139,7 @@ class CustomerCompanySerializer(serializers.ModelSerializer):
             "next_invoice_number",   # server increments on invoice creation
             "logo_url",
         ]
+        extra_kwargs = _required_text(*COMPANY_REQUIRED_FIELDS)
 
 
 # ──────────────────────────────────────────────────────────────────────

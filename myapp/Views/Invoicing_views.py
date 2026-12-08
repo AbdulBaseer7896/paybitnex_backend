@@ -50,9 +50,14 @@ class ClientViewSet(viewsets.ModelViewSet):
         if not _is_customer(self.request):
             return Client.objects.none()
         qs = Client.objects.filter(customer=u)
-        # Exclude archived by default; `?include_archived=true` flips it.
+        # The list hides archived clients by default; `?include_archived=true`
+        # flips it. Detail actions (retrieve / update / restore / delete)
+        # always find the customer's own client, archived or not — otherwise
+        # "Restore" (PATCH is_archived=false) and editing an archived client
+        # returned 404.
         p = self.request.query_params
-        if p.get("include_archived") not in ("1", "true", "True", "yes"):
+        if (self.action == "list"
+                and p.get("include_archived") not in ("1", "true", "True", "yes")):
             qs = qs.exclude(is_archived=True)
         # Optional search across name / email / company.
         search = (p.get("search") or "").strip()
