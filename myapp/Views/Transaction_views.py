@@ -314,15 +314,17 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
             # Customers see every one of their own payments, including stale
             # ones — they're the ones who need to confirm those.
             qs = qs.filter(customer=u)
-            return self._apply_date_filter(qs)
+            return self._apply_common_filters(qs)
 
         # Staff: apply the stale filter ONLY on the list action. For a
         # retrieve (detail page) or update, we return the full unfiltered queryset
         # so staff can open, edit, or force-complete any payment directly.
         if self.action == "summary":
-            return self._apply_date_filter(qs)
+            return self._apply_common_filters(qs)
 
-        if self.action != "list":
+        # The CSV export must return exactly what the list shows, so it
+        # goes through the same stale handling + filters as the list.
+        if self.action not in ("list", "export_csv"):
             return qs
 
         # List view: by default exclude stale PKR_SENT payments so the
@@ -339,6 +341,9 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
 
         p = self.request.query_params
         only_stale = p.get("only_stale") in ("1", "true", "True", "yes")
+        # Same default for the list and the CSV export (stale rows hidden),
+        # so one query string always gives the same rows in both. Callers
+        # that want stale rows pass ?include_stale=true explicitly.
         include_stale = p.get("include_stale") in ("1", "true", "True", "yes")
 
         from myapp.Utils.stale_payment_tasks import _resolve_threshold_minutes
@@ -355,22 +360,53 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         elif not include_stale:
             qs = qs.exclude(stale_q)
 
-        return self._apply_date_filter(qs)
+        return self._apply_common_filters(qs)
+
+    def _apply_common_filters(self, qs):
+        """Filters shared by the list, the summary and the CSV export, so
+        the row count, the dashboard numbers and the export always agree.
+
+        Besides the date range: ?payment_method=<code> and
+        ?amount_min= / ?amount_max= (inclusive, in the payment currency).
+        Invalid values are ignored, like the date filter. status, currency
+        and customer are handled by `filterset_fields`.
+        """
+        qs = self._apply_date_filter(qs)
+        p = self.request.query_params
+        method = (p.get("payment_method") or "").strip()
+        if method:
+            qs = qs.filter(payment_method_id=method)
+        for key, lookup in (("amount_min", "amount__gte"), ("amount_max", "amount__lte")):
+            raw = (p.get(key) or "").strip().replace(",", "")
+            if not raw:
+                continue
+            value = _finite_decimal(raw)
+            if value is not None:
+                qs = qs.filter(**{lookup: value})
+        return qs
 
     def filter_queryset(self, queryset):
         qs = super().filter_queryset(queryset)
         search = (self.request.query_params.get("search") or "").strip()
         if search:
-            from decimal import Decimal, InvalidOperation
             from django.db.models import Q
+            from rest_framework.filters import OrderingFilter, SearchFilter
             clean = search.lstrip("$€£¥").replace(",", "").strip()
-            try:
-                val = Decimal(clean)
-                qs = qs | queryset.filter(
+            val = _finite_decimal(clean)
+            if val is not None:
+                # Numeric search also matches exact amounts. That extra
+                # branch must carry every other filter too (customer,
+                # status, currency, amount, ...): run all filter backends
+                # except search + ordering on it, so it can never add a
+                # row the rest of the query string excludes.
+                scoped = queryset
+                for backend in self.filter_backends:
+                    if issubclass(backend, (SearchFilter, OrderingFilter)):
+                        continue
+                    scoped = backend().filter_queryset(self.request, scoped, self)
+                qs = qs | scoped.filter(
                     Q(amount=val) | Q(net_pkr=val) | Q(amount_str__icontains=clean) | Q(net_pkr_str__icontains=clean)
                 )
-            except (InvalidOperation, ValueError):
-                pass
         return qs
 
     def _apply_date_filter(self, qs):
@@ -552,103 +588,41 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         """
         GET /transactions/payments/export.csv
 
-        Streams a CSV of incoming payments matching the same filters
-        the list endpoint accepts: ?customer=, ?status=, ?date_from=,
-        ?date_to=, ?search=. Designed to back the "Export CSV" button
-        on the per-customer transactions view.
+        Streams a CSV of exactly the payments the list endpoint returns
+        for the same query string (it runs the list's own queryset and
+        filters): ?customer=, ?status=, ?currency=, ?payment_method=,
+        ?amount_min=, ?amount_max=, ?date_from=, ?date_to=, ?date_by=,
+        ?search=, ?include_stale= / ?only_stale=, ?ordering=.
+        Defaults are the list's: stale rows excluded, newest submission
+        first. Pass ?include_stale=true / ?ordering= to change them.
+        Admin / accountant only.
+
+        Cells that come from user input are made safe for spreadsheets:
+        values starting with = + - @ (or a tab / CR) get a leading
+        apostrophe so they are never run as formulas, and long numeric
+        IDs (references, bank / app transaction IDs, phone numbers) are
+        kept as text so Excel doesn't turn them into 1.23E+15.
 
         The Content-Disposition filename includes the customer's name
         (slugified) when ?customer= is present so downloads are easy
         to organize, otherwise it falls back to a date-stamped name.
         """
         import csv
-        import io
-        from datetime import datetime
         from django.http import StreamingHttpResponse
 
-        # Re-use the filterset / search-fields machinery from the
-        # ListModelMixin so the export honours the exact same filters
-        # as the list endpoint. We deliberately bypass `get_queryset`'s
-        # stale-exclusion when the caller is exporting — they may want
-        # to see all completed transactions including stale ones — but
-        # we honour an explicit ?only_stale flag.
+        # Exactly the list's queryset: same stale handling, filters,
+        # search, ordering and defaults (no export-only defaults). The
+        # heavy prefetches used by the list serializer are not needed.
         qs = (
-            IncomingPayment.objects
+            self.filter_queryset(self.get_queryset())
+            .prefetch_related(None)
             .select_related(
                 "customer", "currency", "payment_method",
                 "verified_by", "handled_by",
             )
         )
-        # Customer scope filter
-        cust_id = request.query_params.get("customer")
-        if cust_id:
-            qs = qs.filter(customer_id=cust_id)
-        # Status filter
-        st = request.query_params.get("status")
-        if st:
-            qs = qs.filter(status=st)
-        # Currency filter (rare, but the list view supports it)
-        cur = request.query_params.get("currency")
-        if cur:
-            qs = qs.filter(currency_id=cur)
-        # Search across reference / external id / customer name / customer email / amount
-        search = (request.query_params.get("search") or "").strip()
-        if search:
-            from django.db.models import Q
-            from django.db.models.functions import Cast
-            from django.db.models import CharField
-            clean_search = search.lstrip("$€£¥").replace(",", "").strip()
-            from decimal import Decimal, InvalidOperation
-            amount_q = Q(amount_str__icontains=search) | Q(net_pkr_str__icontains=search)
-            try:
-                val = Decimal(clean_search)
-                amount_q = amount_q | Q(amount=val) | Q(net_pkr=val) | Q(amount_str__icontains=clean_search) | Q(net_pkr_str__icontains=clean_search)
-            except (InvalidOperation, ValueError):
-                pass
-            qs = qs.annotate(
-                amount_str=Cast("amount", output_field=CharField()),
-                net_pkr_str=Cast("net_pkr", output_field=CharField()),
-            ).filter(
-                Q(reference__icontains=search)
-                | Q(external_transaction_id__icontains=search)
-                | Q(customer__full_name__icontains=search)
-                | Q(customer__profile__full_name__icontains=search)
-                | Q(customer__email__icontains=search)
-                | amount_q
-            )
-        # Date range — inclusive of both bounds, calendar-day semantics.
-        # Filters on the TRANSACTION date (occurred_on, falling back to
-        # the entry date for legacy rows) — same semantics as the list.
-        from django.db.models.functions import Coalesce, TruncDate
-        from django.db.models import DateField
-        qs = qs.annotate(
-            tx_date=Coalesce(
-                "occurred_on", TruncDate("created_at"),
-                output_field=DateField(),
-            ),
-        )
-        try:
-            df = request.query_params.get("date_from")
-            dt_ = request.query_params.get("date_to")
-            date_by = (request.query_params.get("date_by") or "tx_date").lower()
-            field_name = "created_at__date" if date_by in ("submission", "created_at") else "tx_date"
 
-            if df:
-                qs = qs.filter(**{f"{field_name}__gte": datetime.strptime(df, "%Y-%m-%d").date()})
-            if dt_:
-                qs = qs.filter(**{f"{field_name}__lte": datetime.strptime(dt_, "%Y-%m-%d").date()})
-        except (ValueError, TypeError):
-            pass
-
-        qs = qs.order_by("-tx_date", "-created_at")
-
-        # Build the CSV in memory. For the data sets this app handles
-        # (low thousands per customer), in-memory is fine. If we ever
-        # need to handle millions of rows we'd swap to the streaming
-        # `csv.writer` + generator pattern.
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow([
+        header = [
             "Reference",
             "Date",
             "Submitted at",
@@ -673,7 +647,7 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
             "Verified at",
             "Completed at",
             "Payment method",
-        ])
+        ]
 
         def fmt_dt(value):
             return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""
@@ -681,47 +655,61 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         def fmt_d(value):
             return value.strftime("%Y-%m-%d") if value else ""
 
-        def s(value):
+        def num(value):
+            # Numbers we produce ourselves: written as plain numbers.
             return "" if value is None else str(value)
 
-        for tx in qs.iterator(chunk_size=500):
+        def row_for(tx):
             cust = tx.customer
             pm = tx.payment_method
-            # Compute rate spread profit for this row
             try:
                 rate_spread_profit = str(tx.compute_rate_spread_profit())
             except Exception:
                 rate_spread_profit = "0.00"
-            writer.writerow([
-                tx.reference,
+            verifier = tx.verified_by
+            return [
+                _csv_id(tx.reference),
+                fmt_d(tx.tx_date),
                 fmt_dt(tx.created_at),
-                cust.full_name or "",
-                cust.email or "",
-                tx.sender_name or "",
-                tx.sender_company or "",
-                tx.sender_bank_name or "",
-                tx.external_transaction_id or "",
+                _csv_text(cust.full_name),
+                _csv_text(cust.email),
+                _csv_text(tx.sender_name),
+                _csv_text(tx.sender_company),
+                _csv_text(tx.sender_bank_name),
+                _csv_id(tx.external_transaction_id),
                 tx.currency_id or "",
-                s(tx.amount),
-                s(tx.exchange_rate),
-                s(tx.real_exchange_rate),
-                s(tx.fee_percentage),
-                s(tx.fee_amount_foreign),
-                s(tx.net_amount_foreign),
-                s(tx.gross_pkr),
-                s(tx.net_pkr),
+                num(tx.amount),
+                num(tx.exchange_rate),
+                num(tx.real_exchange_rate),
+                num(tx.fee_percentage),
+                num(tx.fee_amount_foreign),
+                num(tx.net_amount_foreign),
+                num(tx.gross_pkr),
+                num(tx.net_pkr),
                 rate_spread_profit,
                 tx.status or "",
-                (tx.verified_by.full_name or tx.verified_by.email) if tx.verified_by_id else "",
+                _csv_text((verifier.full_name or verifier.email) if verifier else ""),
                 fmt_dt(tx.verified_at),
                 fmt_dt(tx.completed_at),
-                pm.label if pm else "",
-            ])
+                _csv_text(pm.label if pm else ""),
+            ]
 
-        # Build a sensible filename. When exporting a specific customer's
-        # transactions we slugify their name so downloads are easy to
-        # tell apart in a Downloads folder full of CSVs.
+        class _Echo:
+            """csv.writer target that hands each row straight back."""
+            def write(self, value):
+                return value
+
+        writer = csv.writer(_Echo())
+
+        def stream():
+            # BOM so Excel on Windows reads the file as UTF-8.
+            yield "\ufeff" + writer.writerow(header)
+            for tx in qs.iterator(chunk_size=500):
+                yield writer.writerow(row_for(tx))
+
+        # Filename: customer's name when exporting one customer's rows.
         slug_part = "all-customers"
+        cust_id = request.query_params.get("customer")
         if cust_id:
             from myapp.Models.Auth_models import User
             target = User.objects.filter(pk=cust_id).first()
@@ -734,14 +722,8 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         date_stamp = timezone.now().strftime("%Y-%m-%d")
         filename = f"transactions-{slug_part}-{date_stamp}.csv"
 
-        body = buf.getvalue().encode("utf-8")
-        # Add BOM so Excel on Windows opens UTF-8 correctly without
-        # mangling non-ASCII characters in customer names. Cheap and
-        # universally understood.
-        body = b"\xef\xbb\xbf" + body
-
         resp = StreamingHttpResponse(
-            iter([body]), content_type="text/csv; charset=utf-8",
+            stream(), content_type="text/csv; charset=utf-8",
         )
         resp["Content-Disposition"] = f'attachment; filename="{filename}"'
         return resp
@@ -2074,3 +2056,49 @@ def customers_with_tx_counts(request):
         })
 
     return Response({"count": len(rows), "results": rows, "capped": len(rows) >= 200})
+
+
+# ── CSV cell helpers (item #15) ─────────────────────────────────────────
+_CSV_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_text(value):
+    """User-entered text → safe CSV cell (no formula injection)."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text.startswith(_CSV_FORMULA_START):
+        return "'" + text
+    return text
+
+
+def _csv_id(value):
+    """IDs / references / phone-like values: keep as text in Excel.
+
+    Purely numeric-looking IDs (digits, spaces, dashes, a leading +) of
+    8+ characters are written as ="..." so Excel shows them unchanged
+    instead of in scientific notation or without leading zeros. The
+    content is restricted to those characters, so the wrapper cannot
+    carry a formula. Anything else goes through _csv_text.
+    """
+    import re
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if len(text) >= 8 and re.fullmatch(r"\+?[0-9][0-9 \-]*", text):
+        return '="' + text + '"'
+    return _csv_text(text)
+
+
+def _finite_decimal(raw):
+    """Parse a user-supplied number; None if it isn't a finite decimal.
+
+    Decimal() also accepts "NaN" and "Infinity", which Django then rejects
+    with an uncaught ValidationError (HTTP 500) when used in a filter.
+    """
+    from decimal import Decimal, InvalidOperation
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return value if value.is_finite() else None
