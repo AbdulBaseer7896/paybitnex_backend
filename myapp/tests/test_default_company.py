@@ -15,6 +15,13 @@ from myapp.Utils.features import set_user_features
 User = get_user_model()
 URL = "/api/v1/invoicing/companies/default/"
 
+# Every field the API requires for a new company.
+FULL_COMPANY = {
+    "email": "ops@second.example", "phone": "+12025550100",
+    "address_line1": "1 Main St", "city": "Austin", "state": "TX",
+    "postal_code": "73301", "country": "US",
+}
+
 
 @override_settings(
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
@@ -98,7 +105,7 @@ class DefaultCompanyTests(APITestCase):
         with mock.patch(lock, wraps=lambda u: None) as m:
             self.client.post(URL)                                   # default
             first = CustomerCompany.objects.get(customer=self.customer)
-            resp = self.client.post(base, {"name": "Second Co"}, format="json")
+            resp = self.client.post(base, {"name": "Second Co", **FULL_COMPANY}, format="json")
             self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
             second = resp.json()["id"]
             self.client.patch(f"{base}{second}/", {"is_primary": True}, format="json")
@@ -109,7 +116,7 @@ class DefaultCompanyTests(APITestCase):
     def test_create_after_default_keeps_one_primary(self):
         self.client.post(URL)
         resp = self.client.post("/api/v1/invoicing/companies/",
-                                {"name": "Second Co"}, format="json")
+                                {"name": "Second Co", **FULL_COMPANY}, format="json")
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
         self.assertFalse(resp.json()["is_primary"])
         self.assertEqual(

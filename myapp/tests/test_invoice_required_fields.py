@@ -1,0 +1,149 @@
+"""Create Invoice: action, due_date and at least one payment method are required."""
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from myapp.Models.Auth_models import UserRole
+from myapp.Models.Core_models import PaymentMethod
+from myapp.Models.Invoicing_models import (
+    Client, CustomerAllowedPaymentMethod, CustomerCompany, Invoice,
+)
+from myapp.Utils.features import set_user_features
+
+User = get_user_model()
+INVOICES = "/api/v1/invoicing/invoices/"
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}},
+)
+@mock.patch("myapp.Views.Invoicing_views._build_and_cache_pdf", lambda *a, **k: None)
+@mock.patch("myapp.Views.Invoicing_views.InvoiceViewSet._send_emails", lambda *a, **k: [])
+class InvoiceRequiredFieldsTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="inv@example.com", password="Pass12345!",
+            role=UserRole.CUSTOMER, full_name="Inv User",
+            is_active=True, email_verified=True,
+        )
+        set_user_features(self.user, {"invoicing": True})
+        token = RefreshToken.for_user(self.user).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.cl = Client.objects.create(customer=self.user, name="Jane", email="j@x.example")
+        self.co = CustomerCompany.objects.create(customer=self.user, name="Acme", is_primary=True)
+        self.zelle, _ = PaymentMethod.objects.get_or_create(code="zelle", defaults={"label": "Zelle"})
+        self.ach, _ = PaymentMethod.objects.get_or_create(code="ach_t", defaults={"label": "ACH"})
+        self.other, _ = PaymentMethod.objects.get_or_create(code="other_t", defaults={"label": "Other"})
+        for pm in (self.zelle, self.ach, self.other):
+            pm.is_active = True
+            pm.save()
+        CustomerAllowedPaymentMethod.objects.create(
+            customer=self.user, payment_method=self.zelle, is_primary=True)
+        CustomerAllowedPaymentMethod.objects.create(
+            customer=self.user, payment_method=self.ach)
+
+    def body(self, **over):
+        data = {
+            "client": str(self.cl.id), "company": str(self.co.id),
+            "action": "draft", "due_date": "2026-12-31",
+            "payment_methods": ["zelle"],
+            "line_items": [{"name": "Work", "quantity": "1", "unit_price": "100"}],
+        }
+        data.update(over)
+        return {k: v for k, v in data.items() if v is not ...}
+
+    # ── create ────────────────────────────────────────────────────────
+    def test_full_body_creates_for_every_action(self):
+        for action in ("draft", "create", "send"):
+            resp = self.client.post(INVOICES, self.body(action=action), format="json")
+            self.assertEqual(resp.status_code, 201, (action, resp.content))
+            self.assertEqual(resp.json()["due_date"], "2026-12-31")
+            self.assertEqual([m["code"] for m in resp.json()["invoice_payment_methods"]], ["zelle"])
+
+    def test_missing_action_due_date_and_methods_all_reported(self):
+        resp = self.client.post(
+            INVOICES, self.body(action=..., due_date=..., payment_methods=...), format="json")
+        self.assertEqual(resp.status_code, 400)
+        body = resp.json()
+        self.assertEqual(body["action"], ["This field is required."])
+        self.assertEqual(body["due_date"], ["This field is required."])
+        self.assertEqual(body["payment_methods"], ["Select at least one payment method."])
+        self.assertFalse(Invoice.objects.exists())
+
+    def test_blank_and_bad_values_rejected(self):
+        for over, field in (
+            ({"action": ""}, "action"),
+            ({"action": "publish"}, "action"),
+            ({"due_date": None}, "due_date"),
+            ({"due_date": ""}, "due_date"),
+            ({"payment_methods": []}, "payment_methods"),
+        ):
+            resp = self.client.post(INVOICES, self.body(**over), format="json")
+            self.assertEqual(resp.status_code, 400, over)
+            self.assertIn(field, resp.json(), over)
+        self.assertFalse(Invoice.objects.exists())
+
+    def test_only_not_allowed_methods_rejected_mixed_keeps_allowed(self):
+        resp = self.client.post(INVOICES, self.body(payment_methods=["other_t"]), format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["payment_methods"],
+                         ["None of these payment methods are enabled on your account."])
+        resp = self.client.post(INVOICES, self.body(payment_methods=["other_t", "ach_t", "zelle"]),
+                                format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual([m["code"] for m in resp.json()["invoice_payment_methods"]],
+                         ["ach_t", "zelle"])
+
+    def test_legacy_single_payment_method_still_accepted(self):
+        resp = self.client.post(
+            INVOICES, self.body(payment_methods=..., payment_method="zelle"), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_customer_without_any_method_gets_clear_message(self):
+        CustomerAllowedPaymentMethod.objects.filter(customer=self.user).delete()
+        resp = self.client.post(INVOICES, self.body(), format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["payment_methods"],
+                         ["No payment method is enabled on your account. "
+                          "Ask the PaidiX team to enable one."])
+
+    # ── edit draft ────────────────────────────────────────────────────
+    def _draft(self):
+        resp = self.client.post(INVOICES, self.body(payment_methods=["zelle", "ach_t"]), format="json")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()["id"]
+
+    def test_patch_may_skip_but_not_clear(self):
+        iid = self._draft()
+        ok = self.client.patch(f"{INVOICES}{iid}/", {"notes": "hi"}, format="json")
+        self.assertEqual(ok.status_code, 200, ok.content)
+        self.assertEqual(len(ok.json()["invoice_payment_methods"]), 2)   # kept
+        for over, field in (({"due_date": None}, "due_date"),
+                            ({"payment_methods": []}, "payment_methods"),
+                            ({"payment_methods": ["other_t"]}, "payment_methods")):
+            bad = self.client.patch(f"{INVOICES}{iid}/", over, format="json")
+            self.assertEqual(bad.status_code, 400, over)
+            self.assertIn(field, bad.json(), over)
+        inv = Invoice.objects.get(pk=iid)
+        self.assertEqual(str(inv.due_date), "2026-12-31")
+        self.assertEqual(inv.invoice_payment_methods.count(), 2)
+
+    def test_patch_can_change_methods_and_due_date(self):
+        iid = self._draft()
+        resp = self.client.patch(f"{INVOICES}{iid}/",
+                                 {"payment_methods": ["ach_t"], "due_date": "2027-01-15"},
+                                 format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["due_date"], "2027-01-15")
+        self.assertEqual([m["code"] for m in resp.json()["invoice_payment_methods"]], ["ach_t"])
+
+    def test_put_requires_due_date(self):
+        iid = self._draft()
+        body = self.body(due_date=..., action=...)
+        resp = self.client.put(f"{INVOICES}{iid}/", body, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("due_date", resp.json())
