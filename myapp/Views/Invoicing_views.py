@@ -901,6 +901,49 @@ def _build_and_cache_pdf(invoice, theme=None):
     return invoice.pdf_file
 
 
+INVOICE_ACTIONS = ("draft", "create", "send")
+
+
+def _requested_method_codes(request, d):
+    """Payment-method codes from `payment_methods` (list) or the legacy
+    single `payment_method`. None when the request mentions neither."""
+    codes = request.data.get("payment_methods")
+    if isinstance(codes, str):
+        codes = [codes]
+    if not codes and d.get("payment_method"):
+        codes = [d["payment_method"].code]
+    return codes
+
+
+def _allowed_methods(customer, codes):
+    """The requested methods the customer may use, in the order sent."""
+    from myapp.Models.Invoicing_models import CustomerAllowedPaymentMethod
+    from myapp.Models.Core_models import PaymentMethod
+
+    allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
+        customer=customer, payment_method__is_active=True,
+    ).values_list("payment_method_id", flat=True))
+    chosen = [
+        pm for pm in PaymentMethod.objects.filter(code__in=codes, is_active=True)
+        if pm.code in allowed_ids
+    ]
+    chosen.sort(key=lambda pm: codes.index(pm.code))
+    return chosen, allowed_ids
+
+
+def _payment_method_error(codes, chosen, allowed_ids):
+    """Error list for `payment_methods`, or None when at least one valid
+    method was chosen. Payment methods are required on every invoice."""
+    if chosen:
+        return None
+    if not allowed_ids:
+        return ["No payment method is enabled on your account. "
+                "Ask the PaidiX team to enable one."]
+    if not codes:
+        return ["Select at least one payment method."]
+    return ["None of these payment methods are enabled on your account."]
+
+
 class InvoiceViewSet(viewsets.ModelViewSet):
     """
     Customer invoice endpoints.
@@ -977,55 +1020,34 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── Resolve payment methods ──
-        # The create form now sends `payment_methods: [codes...]` for
-        # multi-method invoices, falling back to the single
-        # `payment_method` field for backward compatibility. We validate
-        # every requested code against the customer's allowed set, then
-        # if the resulting list is empty, fall through to the admin's
-        # global default (primary) so the invoice still has a payment
-        # section when possible.
-        from myapp.Models.Invoicing_models import (
-            CustomerAllowedPaymentMethod, InvoicePaymentMethod,
-        )
-        from myapp.Models.Core_models import PaymentMethod
+        # ── Required: action, due_date, payment methods ──
+        # Payment methods come from `payment_methods: [codes...]` or the
+        # legacy single `payment_method`. Codes the customer isn't allowed
+        # are dropped; at least one allowed method must remain. There is
+        # no silent fallback to the admin default any more.
+        from myapp.Models.Invoicing_models import InvoicePaymentMethod
 
-        requested_codes = request.data.get("payment_methods") or []
-        if (not requested_codes) and d.get("payment_method"):
-            requested_codes = [d["payment_method"].code]
-
-        allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
-            customer=request.user,
-            payment_method__is_active=True,
-        ).values_list("payment_method_id", flat=True))
-
-        # Keep only methods the customer has access to. We filter by
-        # the requested codes at the DB layer, then intersect with the
-        # customer's allowed set in Python — two separate lookups (code
-        # = PK string, allowed_ids = PK string set) so we can't fold
-        # them into a single filter() call anyway.
-        chosen_methods = [
-            pm for pm in PaymentMethod.objects.filter(
-                code__in=requested_codes,
-                is_active=True,
-            )
-            if pm.code in allowed_ids
-        ]
-        # Preserve the order the customer sent them in.
-        chosen_methods.sort(key=lambda pm: requested_codes.index(pm.code))
-
-        # Empty selection → cascade to admin global primary, else None.
-        if not chosen_methods:
-            fallback = _resolve_payment_method_for_invoice(
-                request.user, None,
-            )
-            if fallback:
-                chosen_methods = [fallback]
+        errors = {}
+        action_flag = str(request.data.get("action") or "").strip().lower()
+        if not action_flag:
+            errors["action"] = ["This field is required."]
+        elif action_flag not in INVOICE_ACTIONS:
+            errors["action"] = [
+                f'"{action_flag}" is not a valid choice. Use draft, create or send.'
+            ]
+        if not d.get("due_date"):
+            errors["due_date"] = ["This field is required."]
+        requested_codes = _requested_method_codes(request, d) or []
+        chosen_methods, allowed_ids = _allowed_methods(request.user, requested_codes)
+        pm_error = _payment_method_error(requested_codes, chosen_methods, allowed_ids)
+        if pm_error:
+            errors["payment_methods"] = pm_error
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
 
         # Legacy single FK — point it at the first method so existing
-        # reports / snapshots stay populated. None is fine if the
-        # customer has no methods granted and no admin default exists.
-        primary_method = chosen_methods[0] if chosen_methods else None
+        # reports / snapshots stay populated.
+        primary_method = chosen_methods[0]
 
         # ── Number + expiry ──
         number = _generate_invoice_number(d["company"])
@@ -1033,15 +1055,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         expires_at = (timezone.now() + timedelta(days=expiry_days)
                       if expiry_days else None)
 
-        # ── Due date default ──
-        # If the customer didn't set a due date, we don't want to
-        # leave the invoice with no payment deadline (rendering
-        # blank in the PDF and feeling unprofessional). Default to
-        # 14 days out, which matches Net-14 — a common accounting
-        # convention. Customers can always edit afterwards.
-        due_date_value = d.get("due_date")
-        if not due_date_value:
-            due_date_value = timezone.now().date() + timedelta(days=14)
+        # Due date is required (validated above).
+        due_date_value = d["due_date"]
 
         # ── Totals ──
         line_items_data = d.pop("line_items", [])
@@ -1050,9 +1065,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         )
 
         # ── Draft vs send ──
-        # Client may pass action="draft" | "create" | "send" (default
-        # "send"). Draft skips email dispatch entirely.
-        action_flag = (request.data.get("action") or "send").lower()
+        # action is "draft" | "create" | "send" (required, checked above).
+        # Draft and create skip email dispatch entirely.
         initial_status = (InvoiceStatus.DRAFT if action_flag == "draft"
                           else InvoiceStatus.DRAFT)   # we flip to sent after emails fire
 
@@ -1163,39 +1177,32 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Company does not belong to you."},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        # Resolve payment methods — mirrors the create() logic exactly.
-        from myapp.Models.Invoicing_models import (
-            CustomerAllowedPaymentMethod, InvoicePaymentMethod,
-        )
-        from myapp.Models.Core_models import PaymentMethod
+        # Resolve payment methods — same rules as create(). Leaving them
+        # out keeps the current ones; if they are sent, at least one
+        # allowed method must remain (an empty list is rejected).
+        from myapp.Models.Invoicing_models import InvoicePaymentMethod
 
-        requested_codes = request.data.get("payment_methods")
-        if requested_codes is None and d.get("payment_method"):
-            requested_codes = [d["payment_method"].code]
-        # None means "client didn't mention them" — keep existing.
-        # Empty list means "client wants to clear them" — honour that.
-        if requested_codes is not None:
-            allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
-                customer=request.user,
-                payment_method__is_active=True,
-            ).values_list("payment_method_id", flat=True))
-            chosen_methods = [
-                pm for pm in PaymentMethod.objects.filter(
-                    code__in=requested_codes, is_active=True,
-                )
-                if pm.code in allowed_ids
-            ]
-            chosen_methods.sort(
-                key=lambda pm: requested_codes.index(pm.code),
+        errors = {}
+        mentioned = ("payment_methods" in request.data
+                     or d.get("payment_method") is not None)
+        if mentioned:
+            requested_codes = _requested_method_codes(request, d) or []
+            chosen_methods, allowed_ids = _allowed_methods(
+                request.user, requested_codes,
             )
-            if not chosen_methods:
-                fallback = _resolve_payment_method_for_invoice(
-                    request.user, None,
-                )
-                if fallback:
-                    chosen_methods = [fallback]
+            pm_error = _payment_method_error(
+                requested_codes, chosen_methods, allowed_ids,
+            )
+            if pm_error:
+                errors["payment_methods"] = pm_error
         else:
             chosen_methods = None   # sentinel — don't touch
+        # Due date is required: a PUT must send it, a PATCH may leave it
+        # out but can't clear it.
+        if ("due_date" in d or not partial) and not d.get("due_date"):
+            errors["due_date"] = ["This field is required."]
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
 
         # Line items.
         line_items_data = d.pop("line_items", None)
