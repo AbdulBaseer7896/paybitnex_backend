@@ -4,6 +4,8 @@
   rejected) payments: pending_by_currency.
 - "Total transferred to you (Lifetime)" must ignore the dashboard's date
   filter: transferred_lifetime.
+- A pkr_sent payment (PKR sent, waiting for the customer to confirm) counts
+  as received, not as pending: received_pkr / received_count / lifetime.
 """
 from datetime import date
 from decimal import Decimal
@@ -77,12 +79,23 @@ class CustomerDashboardSummaryTests(APITestCase):
 
     def test_transferred_lifetime_ignores_the_date_filter(self):
         body = self.client.get(SUMMARY, NOVEMBER).json()
-        self.assertEqual(body["transferred"], 133000.0)            # November only
-        self.assertEqual(body["transferred_lifetime"], 403000.0)   # + October, not the other customer
+        # DONE + SENT (pkr_sent) + DONE-OCT, not the other customer
+        self.assertEqual(body["transferred_lifetime"], 513000.0)
         # Other filters don't narrow it either.
         narrowed = self.client.get(SUMMARY, {**NOVEMBER, "status": "submitted",
                                              "currency": "GBP"}).json()
-        self.assertEqual(narrowed["transferred_lifetime"], 403000.0)
+        self.assertEqual(narrowed["transferred_lifetime"], 513000.0)
+
+    def test_pkr_sent_counts_as_received_not_pending(self):
+        body = self.client.get(SUMMARY, NOVEMBER).json()
+        # PKR received card (filtered): DONE + SENT
+        self.assertEqual(body["received_pkr"], 243000.0)
+        self.assertEqual(body["received_count"], 2)
+        # Awaiting verification = sum of pending_by_currency counts: SUB, REV, VER, HOLD
+        self.assertEqual(sum(c["count"] for c in body["pending_by_currency"].values()), 4)
+        # Existing fields keep their meaning (admin dashboard, other clients).
+        self.assertEqual(body["transferred"], 133000.0)   # completed only
+        self.assertEqual(body["pending"], 5)              # still includes pkr_sent
 
     def test_pending_follows_the_date_filter(self):
         october = {"date_by": "tx_date", "date_from": "2026-10-01", "date_to": "2026-10-31"}

@@ -58,12 +58,16 @@ from myapp.notifications.services import (
 
 log = logging.getLogger(__name__)
 
-# Customer dashboard "Pending in foreign currency": payments whose foreign
-# amount hasn't been turned into PKR for the customer yet (#2). Same set as
-# the dashboard's own fallback (PENDING_STATUSES in CustomerDashboard.jsx).
+# Customer dashboard (#2). Pending: the foreign amount hasn't been turned
+# into PKR for the customer yet. Received: the PKR has been sent to the
+# customer's bank (pkr_sent = sent, waiting for the customer to confirm).
+# Same sets as the dashboard's own fallback in CustomerDashboard.jsx.
 CUSTOMER_PENDING_STATUSES = (
     TransactionStatus.SUBMITTED, TransactionStatus.UNDER_REVIEW,
     TransactionStatus.VERIFIED, TransactionStatus.ON_HOLD,
+)
+CUSTOMER_RECEIVED_STATUSES = (
+    TransactionStatus.PKR_SENT, TransactionStatus.COMPLETED,
 )
 
 
@@ -592,11 +596,14 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
                 r["currency_id"]: {"total": float(r["total"] or 0), "count": r["count"]}
                 for r in pending_rows
             }
-            # "Total transferred to you (Lifetime)": every completed payment
-            # of this customer, ignoring the dashboard's date/currency/status
-            # filters. `transferred` above stays filtered (PKR received card).
+            # "PKR received" (filtered) and "Total transferred to you
+            # (Lifetime)" (no filters): PKR sent to the customer's bank,
+            # completed or still waiting for their confirmation (pkr_sent).
+            # `transferred` (completed only) is unchanged for other clients.
+            received = qs.filter(status__in=CUSTOMER_RECEIVED_STATUSES).aggregate(
+                v=Sum("net_pkr"), n=Count("id"))
             transferred_lifetime = IncomingPayment.objects.filter(
-                customer=request.user, status=TransactionStatus.COMPLETED,
+                customer=request.user, status__in=CUSTOMER_RECEIVED_STATUSES,
             ).aggregate(v=Sum("net_pkr"))["v"] or Decimal("0")
             return Response({
                 "total_count": total_count,
@@ -606,6 +613,8 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
                 "gross_pkr_received": float(gross_pkr_received),
                 "transferred": float(transferred),
                 "transferred_lifetime": float(transferred_lifetime),
+                "received_pkr": float(received["v"] or 0),
+                "received_count": received["n"] or 0,
                 "pending": status_counts["pending"] or 0,
                 "completed": status_counts["completed"] or 0,
                 "rejected": status_counts["rejected"] or 0,
