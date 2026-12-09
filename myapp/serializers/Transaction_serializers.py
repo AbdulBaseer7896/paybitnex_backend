@@ -12,8 +12,11 @@ from myapp.Utils.file_validators import validate_image_file, validate_doc_file
 from decimal import Decimal
 from rest_framework import serializers
 
+from myapp.Models.Auth_models import UserRole
+
 from myapp.Models.Transaction_models import (
     IncomingPayment, OutgoingPKRTransfer, OutgoingPKRTransferReceipt, TransactionStatusHistory,
+    customer_visible_rate,
 )
 from myapp.Models.Core_models import PaymentMethod
 
@@ -150,6 +153,20 @@ class TransactionStatusHistorySerializer(serializers.ModelSerializer):
             "note", "created_at",
         ]
         read_only_fields = fields
+
+
+def _hide_provisional_rate(serializer, instance, data):
+    """Customers don't see a provisional rate or the Gross PKR built on it
+    (#18); staff still do."""
+    request = serializer.context.get("request")
+    role = getattr(getattr(request, "user", None), "role", None)
+    if role == UserRole.CUSTOMER:
+        rate, gross = customer_visible_rate(instance)
+        if "exchange_rate" in data and rate is None:
+            data["exchange_rate"] = None
+        if "gross_pkr" in data and gross is None:
+            data["gross_pkr"] = None
+    return data
 
 
 class IncomingPaymentSerializer(serializers.ModelSerializer):
@@ -358,6 +375,9 @@ class IncomingPaymentSerializer(serializers.ModelSerializer):
         t = self._transfer(obj)
         return t.bank_verified_at.isoformat() if t and t.bank_verified_at else None
 
+    def to_representation(self, instance):
+        return _hide_provisional_rate(self, instance, super().to_representation(instance))
+
     class Meta:
         model = IncomingPayment
         fields = [
@@ -431,6 +451,9 @@ class IncomingPaymentDashboardSerializer(serializers.ModelSerializer):
     those fields for 500 rows only adds database, signing, and JSON work.
     """
     currency_code = serializers.CharField(source="currency_id", read_only=True)
+
+    def to_representation(self, instance):
+        return _hide_provisional_rate(self, instance, super().to_representation(instance))
 
     class Meta:
         model = IncomingPayment

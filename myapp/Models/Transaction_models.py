@@ -33,6 +33,30 @@ class TransactionStatus(models.TextChoices):
     REJECTED = "rejected", "Rejected"
 
 
+# The words the customer portal uses for each status (frontend
+# STATUS_LABELS). Staff screens use TransactionStatus labels; anything sent
+# to a customer (CSV export, …) uses these so it reads like the portal.
+CUSTOMER_STATUS_LABELS = {
+    **{value: label for value, label in TransactionStatus.choices},
+    TransactionStatus.SUBMITTED: "Submitted",
+    TransactionStatus.UNDER_REVIEW: "Under Processing",
+    TransactionStatus.VERIFIED: "Verified",
+    TransactionStatus.PKR_SENT: "PKR Sent",
+}
+
+
+def customer_visible_rate(payment):
+    """(exchange_rate, gross_pkr) as a customer may see them.
+
+    A provisional rate (admin default / live market, applied on submit) is
+    internal: customers get None for both until verification applies the
+    real rate (#18). One rule for the API and the customer CSV.
+    """
+    if payment.is_rate_provisional:
+        return None, None
+    return payment.exchange_rate, payment.gross_pkr
+
+
 class IncomingPayment(models.Model):
     """Payment received by customer (USD). EUR/GBP retained only for legacy rows."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

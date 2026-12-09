@@ -119,7 +119,7 @@ class CustomerExportTests(APITestCase):
             self.assertNotIn(internal, header)
         row = dict(zip(header, rows[0]))
         self.assertEqual(row["Exchange rate"], "278.500000")
-        self.assertEqual(row["Rate status"], "Final")
+        self.assertNotIn("Rate status", header)
         self.assertEqual(row["Net PKR"], "66143.75")
         self.assertEqual(row["Status"], "Verified")
         self.assertEqual(row["Payment method"], "Zelle")

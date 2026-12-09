@@ -2,6 +2,7 @@
 import logging
 import re
 
+from django.db import models
 from rest_framework import serializers
 
 from myapp.Models.Invoicing_models import Client, CustomerCompany
@@ -269,6 +270,13 @@ class InvoiceLineItemSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "total"]
 
 
+class InvoiceAction(models.TextChoices):
+    """What POST /invoices/ does after saving (`action`, required)."""
+    DRAFT = "draft", "Save as draft"
+    CREATE = "create", "Create without sending"
+    SEND = "send", "Create and email the client"
+
+
 class InvoiceSerializer(serializers.ModelSerializer):
     """Full-fat invoice serializer — used for list, detail, and create.
 
@@ -278,6 +286,15 @@ class InvoiceSerializer(serializers.ModelSerializer):
     record at create time.
     """
     line_items = InvoiceLineItemSerializer(many=True)
+    # Required on create (see __init__; not a model field). The
+    # error lists the choices from InvoiceAction, so it can't drift.
+    action = serializers.ChoiceField(
+        choices=InvoiceAction.choices, write_only=True, required=False,
+        error_messages={"invalid_choice": (
+            '"{input}" is not a valid choice. Use '
+            + ", ".join(InvoiceAction.values) + "."
+        )},
+    )
     public_url = serializers.SerializerMethodField()
     pdf_url = serializers.SerializerMethodField()
     pdf_download_url = serializers.SerializerMethodField()
@@ -462,6 +479,12 @@ class InvoiceSerializer(serializers.ModelSerializer):
         # Non-S3 fallback — same as inline URL; browser will decide.
         return self.get_payment_proof_url(obj)
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # `action` is required when creating, ignored when editing a draft.
+        if self.instance is None and "action" in self.fields:
+            self.fields["action"].required = True
+
     class Meta:
         model = Invoice
         fields = [
@@ -489,7 +512,17 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "payment_proof_download_url",
             "payment_proof_filename",
             "created_at", "updated_at",
+            "action",
         ]
+        # due_date is required: a create or PUT must send it, a PATCH may
+        # leave it out but can't clear it (no default due date any more).
+        extra_kwargs = {"due_date": {
+            "required": True, "allow_null": False,
+            # Shown under the field by the app, so say it plainly.
+            "error_messages": {"required": "Due date is required.",
+                               "null": "Due date is required.",
+                               "invalid": "Enter the due date as YYYY-MM-DD."},
+        }}
         read_only_fields = [
             "id", "number",
             "customer",

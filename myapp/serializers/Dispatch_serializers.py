@@ -189,10 +189,17 @@ class DispatchToInvoiceSerializer(serializers.Serializer):
     """
     client_id = serializers.UUIDField(required=True)
     company_id = serializers.UUIDField(required=True)
+    # Same rules as POST /invoicing/invoices/: a due date and at least one
+    # allowed payment method (checked in the view) are required.
     payment_method_codes = serializers.ListField(
         child=serializers.CharField(), required=False, default=list,
     )
-    due_date = serializers.DateField(required=False, allow_null=True)
+    due_date = serializers.DateField(
+        required=True, allow_null=False,
+        error_messages={"required": "Due date is required.",
+                        "null": "Due date is required.",
+                        "invalid": "Enter the due date as YYYY-MM-DD."},
+    )
     tax_percent = serializers.DecimalField(
         max_digits=5, decimal_places=2, required=False, default=Decimal("0"),
     )

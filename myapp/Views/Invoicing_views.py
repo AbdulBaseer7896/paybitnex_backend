@@ -202,9 +202,13 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
         Lets a brand-new customer issue their first invoice without first
         visiting Settings → My Companies. Idempotent:
           - has companies → 200 with the primary (or first) one
-          - has none      → 201 with a new primary company built from
-                            the profile (name, email, phone, address)
-        The customer can edit or replace it later in Settings.
+          - has none      → the profile's details are checked against the
+                            same required fields as POST /companies/:
+              * all present → 201 with a new primary company
+              * any missing → 400 {"detail", "missing": [fields],
+                              "prefill": {profile values}} and nothing is
+                              created; the app opens the Add Company form
+                              pre-filled so the customer completes it.
         """
         if not _is_customer(request):
             return Response(
@@ -224,8 +228,18 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
                     self.get_serializer(existing).data,
                     status=status.HTTP_200_OK,
                 )
+            prefill = _company_fields_from_profile(u)
+            ser = CustomerCompanySerializer(data=prefill, context={"request": request})
+            if not ser.is_valid():
+                return Response(
+                    {"detail": "Add your company details before the first "
+                               "invoice: " + ", ".join(sorted(ser.errors)) + ".",
+                     "missing": sorted(ser.errors),
+                     "prefill": prefill},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             obj = CustomerCompany.objects.create(
-                customer=u, is_primary=True, **_company_fields_from_profile(u),
+                customer=u, is_primary=True, **ser.validated_data,
             )
         AuditLog.record(
             user=u, action=AuditLog.ACTION_CREATE, target=obj,
@@ -901,9 +915,6 @@ def _build_and_cache_pdf(invoice, theme=None):
     return invoice.pdf_file
 
 
-INVOICE_ACTIONS = ("draft", "create", "send")
-
-
 def _requested_method_codes(request, d):
     """Payment-method codes from `payment_methods` (list) or the legacy
     single `payment_method`. None when the request mentions neither."""
@@ -1020,30 +1031,18 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── Required: action, due_date, payment methods ──
-        # Payment methods come from `payment_methods: [codes...]` or the
-        # legacy single `payment_method`. Codes the customer isn't allowed
-        # are dropped; at least one allowed method must remain. There is
-        # no silent fallback to the admin default any more.
+        # `action` and `due_date` are required by InvoiceSerializer.
+        # Payment methods: at least one allowed method must remain after
+        # dropping codes the customer can't use (no silent fallback).
         from myapp.Models.Invoicing_models import InvoicePaymentMethod
 
-        errors = {}
-        action_flag = str(request.data.get("action") or "").strip().lower()
-        if not action_flag:
-            errors["action"] = ["This field is required."]
-        elif action_flag not in INVOICE_ACTIONS:
-            errors["action"] = [
-                f'"{action_flag}" is not a valid choice. Use draft, create or send.'
-            ]
-        if not d.get("due_date"):
-            errors["due_date"] = ["This field is required."]
+        action_flag = d.pop("action")
         requested_codes = _requested_method_codes(request, d) or []
         chosen_methods, allowed_ids = _allowed_methods(request.user, requested_codes)
         pm_error = _payment_method_error(requested_codes, chosen_methods, allowed_ids)
         if pm_error:
-            errors["payment_methods"] = pm_error
-        if errors:
-            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"payment_methods": pm_error},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         # Legacy single FK — point it at the first method so existing
         # reports / snapshots stay populated.
@@ -1055,8 +1054,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         expires_at = (timezone.now() + timedelta(days=expiry_days)
                       if expiry_days else None)
 
-        # Due date is required (validated above).
-        due_date_value = d["due_date"]
+        due_date_value = d["due_date"]   # required by InvoiceSerializer
 
         # ── Totals ──
         line_items_data = d.pop("line_items", [])
@@ -1182,7 +1180,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         # allowed method must remain (an empty list is rejected).
         from myapp.Models.Invoicing_models import InvoicePaymentMethod
 
-        errors = {}
+        d.pop("action", None)   # only meaningful on create
         mentioned = ("payment_methods" in request.data
                      or d.get("payment_method") is not None)
         if mentioned:
@@ -1194,15 +1192,12 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 requested_codes, chosen_methods, allowed_ids,
             )
             if pm_error:
-                errors["payment_methods"] = pm_error
+                return Response({"payment_methods": pm_error},
+                                status=status.HTTP_400_BAD_REQUEST)
         else:
             chosen_methods = None   # sentinel — don't touch
-        # Due date is required: a PUT must send it, a PATCH may leave it
-        # out but can't clear it.
-        if ("due_date" in d or not partial) and not d.get("due_date"):
-            errors["due_date"] = ["This field is required."]
-        if errors:
-            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+        # due_date: required on PUT, can't be cleared on PATCH — both
+        # enforced by InvoiceSerializer.
 
         # Line items.
         line_items_data = d.pop("line_items", None)
@@ -1608,9 +1603,10 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         Client / company names come from the invoice's own snapshot, i.e.
         what was printed on it.
         """
-        import csv
-        from django.http import StreamingHttpResponse
-        from myapp.Views.Transaction_views import _csv_text, _csv_id
+        from myapp.Views.Transaction_views import (
+            _csv_text, _csv_id, _csv_date, _csv_datetime, _csv_num,
+            _csv_stream_response, _csv_filename_date,
+        )
 
         if not _is_customer(request):
             return Response({"detail": "Only customers have invoices."},
@@ -1624,12 +1620,6 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             "Payment method", "Sent at", "Paid at",
         ]
 
-        def fmt_dt(value):
-            return timezone.localtime(value).strftime("%Y-%m-%d %H:%M") if value else ""
-
-        def fmt_d(value):
-            return value.isoformat() if value else ""
-
         def row_for(inv):
             client = inv.client_snapshot or {}
             company = inv.company_snapshot or {}
@@ -1637,38 +1627,28 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 inv.payment_method.label if inv.payment_method else "")
             return [
                 _csv_id(inv.number),
-                fmt_d(inv.issue_date),
-                fmt_d(inv.due_date),
+                _csv_date(inv.issue_date),
+                _csv_date(inv.due_date),
                 _csv_text(client.get("name", "")),
                 _csv_text(client.get("company_name", "")),
                 _csv_text(client.get("email", "")),
                 _csv_text(company.get("name", "")),
                 labels.get(inv.status, inv.status),
                 inv.currency_code,
-                str(inv.subtotal),
-                str(inv.tax_percent),
-                str(inv.tax_amount),
-                str(inv.total),
+                _csv_num(inv.subtotal),
+                _csv_num(inv.tax_percent),
+                _csv_num(inv.tax_amount),
+                _csv_num(inv.total),
                 _csv_text(method),
-                fmt_dt(inv.sent_to_client_at),
-                fmt_dt(inv.paid_at),
+                _csv_datetime(inv.sent_to_client_at),
+                _csv_datetime(inv.paid_at),
             ]
 
-        class _Echo:
-            def write(self, value):
-                return value
-
-        writer = csv.writer(_Echo())
-
-        def stream():
-            yield "﻿" + writer.writerow(header)
-            for inv in qs.iterator(chunk_size=500):
-                yield writer.writerow(row_for(inv))
-
-        filename = f"my-invoices-{timezone.localdate().isoformat()}.csv"
-        resp = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
-        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
-        return resp
+        return _csv_stream_response(
+            header,
+            (row_for(inv) for inv in qs.iterator(chunk_size=500)),
+            f"my-invoices-{_csv_filename_date()}.csv",
+        )
 
     def _send_emails(self, invoice):
         """Send PDF + share link to client and BCC the customer."""

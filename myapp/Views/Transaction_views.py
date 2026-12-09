@@ -33,6 +33,7 @@ from myapp.Models.BankEmail_models import BankAlertStatus
 from myapp.Models.Transaction_models import (
     IncomingPayment, OutgoingPKRTransfer, OutgoingPKRTransferReceipt, TransactionStatus,
     TransactionStatusHistory, BankVerificationStatus, BankVerificationSource,
+    CUSTOMER_STATUS_LABELS, customer_visible_rate,
 )
 from myapp.serializers.Transaction_serializers import (
     IncomingPaymentSerializer, IncomingPaymentDashboardSerializer,
@@ -439,17 +440,6 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
     # Same query string as the customer's payments list -> same rows, same
     # order. Only customer-facing columns: no internal rate, spread profit,
     # verifier or other-customer data.
-    CUSTOMER_STATUS_LABELS = {
-        # Same words the portal shows (frontend STATUS_LABELS).
-        TransactionStatus.SUBMITTED: "Submitted",
-        TransactionStatus.UNDER_REVIEW: "Under Processing",
-        TransactionStatus.VERIFIED: "Verified",
-        TransactionStatus.PKR_SENT: "PKR Sent",
-        TransactionStatus.COMPLETED: "Completed",
-        TransactionStatus.ON_HOLD: "On Hold",
-        TransactionStatus.REJECTED: "Rejected",
-    }
-
     @action(
         detail=False, methods=["get"],
         permission_classes=[IsAuthenticated],
@@ -462,10 +452,9 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         query params (?status=, ?currency=, ?payment_method=, ?search=,
         ?amount_min=, ?amount_max=, ?date_from=, ?date_to=, ?date_by=,
         ?ordering=) and returns the same rows in the same order.
+        While a payment's rate is still provisional, the exchange rate and
+        Gross PKR are left blank, as on the portal and in the API (#18).
         """
-        import csv
-        from django.http import StreamingHttpResponse
-
         if getattr(request.user, "role", None) != UserRole.CUSTOMER:
             return Response(
                 {"detail": "This export is for customers. Staff use export.csv."},
@@ -481,61 +470,38 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
             "Reference", "Date", "Submitted at",
             "Sender name", "Sender company", "Payment method",
             "Confirmation code", "Currency", "Amount",
-            "Exchange rate", "Rate status", "Fee %", "Fee", "Net (foreign)",
+            "Exchange rate", "Fee %", "Fee", "Net (foreign)",
             "Gross PKR", "Net PKR", "Status", "Verified at", "Completed at",
         ]
 
-        def fmt_dt(value):
-            return timezone.localtime(value).strftime("%Y-%m-%d %H:%M") if value else ""
-
-        def fmt_d(value):
-            return value.strftime("%Y-%m-%d") if value else ""
-
-        def num(value):
-            return "" if value is None else str(value)
-
         def row_for(tx):
-            if tx.exchange_rate is None:
-                rate_status = ""
-            else:
-                rate_status = "Provisional" if tx.is_rate_provisional else "Final"
+            rate, gross = customer_visible_rate(tx)
             return [
                 _csv_id(tx.reference),
-                fmt_d(tx.tx_date),
-                fmt_dt(tx.created_at),
+                _csv_date(tx.tx_date),
+                _csv_datetime(tx.created_at),
                 _csv_text(tx.sender_name),
                 _csv_text(tx.sender_company),
                 _csv_text(tx.payment_method.label if tx.payment_method else ""),
                 _csv_id(tx.external_transaction_id),
                 tx.currency_id or "",
-                num(tx.amount),
-                num(tx.exchange_rate),
-                rate_status,
-                num(tx.fee_percentage),
-                num(tx.fee_amount_foreign),
-                num(tx.net_amount_foreign),
-                num(tx.gross_pkr),
-                num(tx.net_pkr),
-                self.CUSTOMER_STATUS_LABELS.get(tx.status, tx.status or ""),
-                fmt_dt(tx.verified_at),
-                fmt_dt(tx.completed_at),
+                _csv_num(tx.amount),
+                _csv_num(rate),
+                _csv_num(tx.fee_percentage),
+                _csv_num(tx.fee_amount_foreign),
+                _csv_num(tx.net_amount_foreign),
+                _csv_num(gross),
+                _csv_num(tx.net_pkr),
+                CUSTOMER_STATUS_LABELS.get(tx.status, tx.status or ""),
+                _csv_datetime(tx.verified_at),
+                _csv_datetime(tx.completed_at),
             ]
 
-        class _Echo:
-            def write(self, value):
-                return value
-
-        writer = csv.writer(_Echo())
-
-        def stream():
-            yield "﻿" + writer.writerow(header)
-            for tx in qs.iterator(chunk_size=500):
-                yield writer.writerow(row_for(tx))
-
-        filename = f"my-payments-{timezone.localdate().isoformat()}.csv"
-        resp = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
-        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
-        return resp
+        return _csv_stream_response(
+            header,
+            (row_for(tx) for tx in qs.iterator(chunk_size=500)),
+            f"my-payments-{_csv_filename_date()}.csv",
+        )
 
     # ---- server-side summary for overview dashboard & customer portal ----
     @action(
@@ -709,9 +675,6 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         (slugified) when ?customer= is present so downloads are easy
         to organize, otherwise it falls back to a date-stamped name.
         """
-        import csv
-        from django.http import StreamingHttpResponse
-
         # Exactly the list's queryset: same stale handling, filters,
         # search, ordering and defaults (no export-only defaults). The
         # heavy prefetches used by the list serializer are not needed.
@@ -751,15 +714,7 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
             "Payment method",
         ]
 
-        def fmt_dt(value):
-            return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""
-
-        def fmt_d(value):
-            return value.strftime("%Y-%m-%d") if value else ""
-
-        def num(value):
-            # Numbers we produce ourselves: written as plain numbers.
-            return "" if value is None else str(value)
+        fmt_dt, fmt_d, num = _csv_datetime, _csv_date, _csv_num
 
         def row_for(tx):
             cust = tx.customer
@@ -796,19 +751,6 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
                 _csv_text(pm.label if pm else ""),
             ]
 
-        class _Echo:
-            """csv.writer target that hands each row straight back."""
-            def write(self, value):
-                return value
-
-        writer = csv.writer(_Echo())
-
-        def stream():
-            # BOM so Excel on Windows reads the file as UTF-8.
-            yield "\ufeff" + writer.writerow(header)
-            for tx in qs.iterator(chunk_size=500):
-                yield writer.writerow(row_for(tx))
-
         # Filename: customer's name when exporting one customer's rows.
         slug_part = "all-customers"
         cust_id = request.query_params.get("customer")
@@ -821,13 +763,10 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
                     ch.lower() if ch.isalnum() else "-"
                     for ch in raw
                 ).strip("-") or "customer"
-        date_stamp = timezone.now().strftime("%Y-%m-%d")
-        filename = f"transactions-{slug_part}-{date_stamp}.csv"
-
-        resp = StreamingHttpResponse(
-            stream(), content_type="text/csv; charset=utf-8",
+        filename = f"transactions-{slug_part}-{_csv_filename_date()}.csv"
+        resp = _csv_stream_response(
+            header, (row_for(tx) for tx in qs.iterator(chunk_size=500)), filename,
         )
-        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
         return resp
 
     # ---- customer submit ----
@@ -2172,6 +2111,51 @@ def _csv_text(value):
     if text.startswith(_CSV_FORMULA_START):
         return "'" + text
     return text
+
+
+def _csv_num(value):
+    """Numbers we produce ourselves: written as plain numbers."""
+    return "" if value is None else str(value)
+
+
+def _csv_date(value):
+    return value.isoformat() if value else ""
+
+
+def _csv_datetime(value):
+    """Timestamps in the server's local time zone (Asia/Karachi)."""
+    return timezone.localtime(value).strftime("%Y-%m-%d %H:%M:%S") if value else ""
+
+
+class _CsvEcho:
+    """csv.writer target that hands each row straight back."""
+    def write(self, value):
+        return value
+
+
+def _csv_stream_response(header, rows, filename):
+    """Stream `header` + `rows` (an iterable of lists) as a CSV download.
+
+    One place for every CSV export: UTF-8 with a BOM so Excel on Windows
+    reads it correctly, rows streamed so large exports don't sit in memory.
+    """
+    import csv
+    from django.http import StreamingHttpResponse
+
+    writer = csv.writer(_CsvEcho())
+
+    def stream():
+        yield "\ufeff" + writer.writerow(header)
+        for row in rows:
+            yield writer.writerow(row)
+
+    resp = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+def _csv_filename_date():
+    return timezone.localdate().isoformat()
 
 
 def _csv_id(value):

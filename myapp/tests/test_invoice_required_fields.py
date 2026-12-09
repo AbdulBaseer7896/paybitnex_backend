@@ -64,15 +64,31 @@ class InvoiceRequiredFieldsTests(APITestCase):
             self.assertEqual(resp.json()["due_date"], "2026-12-31")
             self.assertEqual([m["code"] for m in resp.json()["invoice_payment_methods"]], ["zelle"])
 
-    def test_missing_action_due_date_and_methods_all_reported(self):
+    def test_missing_action_and_due_date_reported_together(self):
         resp = self.client.post(
-            INVOICES, self.body(action=..., due_date=..., payment_methods=...), format="json")
+            INVOICES, self.body(action=..., due_date=...), format="json")
         self.assertEqual(resp.status_code, 400)
         body = resp.json()
         self.assertEqual(body["action"], ["This field is required."])
-        self.assertEqual(body["due_date"], ["This field is required."])
-        self.assertEqual(body["payment_methods"], ["Select at least one payment method."])
+        self.assertEqual(body["due_date"], ["Due date is required."])
         self.assertFalse(Invoice.objects.exists())
+
+    def test_missing_payment_methods(self):
+        resp = self.client.post(INVOICES, self.body(payment_methods=...), format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["payment_methods"], ["Select at least one payment method."])
+
+    def test_bad_action_message_lists_the_choices(self):
+        resp = self.client.post(INVOICES, self.body(action="publish"), format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["action"],
+                         ['"publish" is not a valid choice. Use draft, create, send.'])
+
+    def test_action_is_ignored_on_draft_edit(self):
+        iid = self.client.post(INVOICES, self.body(), format="json").json()["id"]
+        resp = self.client.patch(f"{INVOICES}{iid}/", {"notes": "x"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertNotIn("action", resp.json())
 
     def test_blank_and_bad_values_rejected(self):
         for over, field in (
