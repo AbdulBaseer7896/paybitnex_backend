@@ -87,8 +87,7 @@ from datetime import date as _date
 from decimal import Decimal
 from types import SimpleNamespace
 
-from django.db.models import DateField, F, Q
-from django.db.models.functions import Coalesce, TruncDate
+from django.db.models import F, Q
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -103,6 +102,7 @@ from myapp.Models.InternalTx_models import (
 from myapp.Models.Transaction_models import (
     IncomingPayment, OutgoingPKRTransfer, TransactionStatus,
 )
+from myapp.Utils.date_range import local_day_end_exclusive, local_day_start
 
 # ── Entry types ───────────────────────────────────────────────────────
 TYPE_CUSTOMER   = "customer_payment"
@@ -220,15 +220,19 @@ def _customer_entries(f, method_map):
     elif f["status"] != "all":
         qs = qs.filter(status=f["status"])
 
+    # created_at is compared with local day bounds, not created_at__date,
+    # so the database can use its index (see myapp.Utils.date_range).
     if f["date_from"]:
         qs = qs.filter(
             Q(occurred_on__gte=f["date_from"])
-            | Q(occurred_on__isnull=True, created_at__date__gte=f["date_from"])
+            | Q(occurred_on__isnull=True,
+                created_at__gte=local_day_start(f["date_from"]))
         )
     if f["date_to"]:
         qs = qs.filter(
             Q(occurred_on__lte=f["date_to"])
-            | Q(occurred_on__isnull=True, created_at__date__lte=f["date_to"])
+            | Q(occurred_on__isnull=True,
+                created_at__lt=local_day_end_exclusive(f["date_to"]))
         )
 
     if f["acct_id"] is not None or f["acct_unassigned"]:
@@ -559,13 +563,23 @@ def _pkr_payout_entries(f):
     if f["method"] and f["method"] not in ("other", "wire"):
         return []
 
-    qs = OutgoingPKRTransfer.objects.annotate(
-        effective_date=Coalesce("transfer_date", TruncDate("sent_at"), output_field=DateField()),
-    )
+    # The payout's date is transfer_date, or the local date of sent_at when
+    # it has none. Same rows as filtering Coalesce(transfer_date,
+    # TruncDate(sent_at)), but sent_at is compared with local day bounds
+    # so its index can be used (see myapp.Utils.date_range).
+    qs = OutgoingPKRTransfer.objects.all()
     if f["date_from"]:
-        qs = qs.filter(effective_date__gte=f["date_from"])
+        qs = qs.filter(
+            Q(transfer_date__gte=f["date_from"])
+            | Q(transfer_date__isnull=True,
+                sent_at__gte=local_day_start(f["date_from"]))
+        )
     if f["date_to"]:
-        qs = qs.filter(effective_date__lte=f["date_to"])
+        qs = qs.filter(
+            Q(transfer_date__lte=f["date_to"])
+            | Q(transfer_date__isnull=True,
+                sent_at__lt=local_day_end_exclusive(f["date_to"]))
+        )
     if f["q"]:
         qs = qs.filter(
             Q(reference__icontains=f["q"])

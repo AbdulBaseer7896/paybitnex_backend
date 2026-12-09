@@ -10,7 +10,8 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from myapp.Models.Auth_models import UserRole
 from myapp.Models.Core_models import Currency, PaymentMethod
 from myapp.Models.InternalTx_models import InternalTransaction
-from myapp.Models.Transaction_models import IncomingPayment
+from myapp.Models.Partner_models import Partner, PartnerLedgerEntry
+from myapp.Models.Transaction_models import IncomingPayment, OutgoingPKRTransfer
 
 User = get_user_model()
 STATEMENT = "/api/v1/statement/"
@@ -63,6 +64,63 @@ class StatementClosingTests(APITestCase):
         self.assertEqual(sum(b["tx_count"] for b in buckets), 2)
         received = sum(Decimal(str(b["total_received_foreign"])) for b in buckets)
         self.assertEqual(received, Decimal("40"))
+
+    # Karachi is UTC+5: (UTC time, inside the 2026-11-03..11-09 window?)
+    BOUNDARIES = [
+        ("IN-FIRST", datetime(2026, 11, 2, 19, 0, 0, tzinfo=dt_tz.utc), True),     # 11-03 00:00 PKT
+        ("OUT-PREV", datetime(2026, 11, 2, 18, 59, 59, tzinfo=dt_tz.utc), False),  # 11-02 23:59:59 PKT
+        ("IN-LAST", datetime(2026, 11, 9, 18, 59, 59, tzinfo=dt_tz.utc), True),    # 11-09 23:59:59 PKT
+        ("OUT-NEXT", datetime(2026, 11, 9, 19, 0, 0, tzinfo=dt_tz.utc), False),    # 11-10 00:00 PKT
+    ]
+    WEEK = {"date_from": "2026-11-03", "date_to": "2026-11-09", "status": "all"}
+
+    def test_closing_partner_ledger_day_bounds(self):
+        partner = Partner.objects.create(name="P1")
+        for i, (ref, when, _inside) in enumerate(self.BOUNDARIES):
+            payment = self.pay(ref, when)
+            PartnerLedgerEntry.objects.create(
+                partner=partner, payment=payment, share_snapshot=Decimal("10"),
+                fee_total_foreign=Decimal("1"), fee_total_pkr=Decimal("280"),
+                amount_foreign=Decimal("1"), amount_pkr=Decimal(10 ** i),
+                currency_code="USD")
+        rollup = self.client.get(CLOSING, self.WEEK).json()["partner_rollup"]
+        self.assertEqual(len(rollup), 1)
+        self.assertEqual(rollup[0]["tx_count"], 2)
+        # IN-FIRST (10**0) + IN-LAST (10**2)
+        self.assertEqual(Decimal(rollup[0]["total_pkr"]), Decimal("101"))
+
+    def test_statement_day_bounds_for_rows_without_their_own_date(self):
+        # Payments with no occurred_on fall back to created_at; payouts with
+        # no transfer_date fall back to sent_at. Both use Karachi day bounds.
+        from myapp.Models.Banking_models import CustomerBankAccount
+        bank_model = CustomerBankAccount._meta.get_field("bank").related_model
+        account = CustomerBankAccount.objects.create(
+            customer=self.customer, bank=bank_model.objects.create(name="Test Bank"),
+            holder_name="Holder", account_number="PK0000000001")
+        for ref, when, _inside in self.BOUNDARIES:
+            self.pay(f"P-{ref}", when, occurred=None)
+            t = OutgoingPKRTransfer.objects.create(
+                reference=f"T-{ref}", customer_bank_account=account,
+                amount_pkr=Decimal("1000"), bank_transaction_id=f"B-{ref}",
+                sent_by=self.admin, transfer_date=None)
+            OutgoingPKRTransfer.objects.filter(pk=t.pk).update(sent_at=when)
+        body = self.client.get(STATEMENT, {**self.WEEK, "page_size": 50}).json()
+        refs = {e["reference"] for e in body["results"]}
+        inside = {r for r, _w, ok in self.BOUNDARIES if ok}
+        self.assertEqual(refs, {f"{p}-{r}" for r in inside for p in ("P", "T")})
+
+    def test_date_filters_do_not_cast_every_row(self):
+        # created_at__date / TruncDate in a WHERE clause cast every row's
+        # timestamp to a date, so the index can't be used. The SQLite
+        # (django_datetime_cast_date) and Postgres (::date) spellings.
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        for url in (STATEMENT, CLOSING):
+            with CaptureQueriesContext(connection) as q:
+                self.assertEqual(self.client.get(url, self.WEEK).status_code, 200)
+            casts = [x["sql"] for x in q.captured_queries
+                     if "cast_date" in x["sql"] or "::date" in x["sql"]]
+            self.assertEqual(casts, [], url)
 
     # ── #8 bank statement: one pass, same chips ───────────────────────
     def test_statement_chips_do_not_depend_on_list_filters(self):

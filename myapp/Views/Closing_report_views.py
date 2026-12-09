@@ -40,6 +40,7 @@ from rest_framework.response import Response
 from myapp.Models.Transaction_models import IncomingPayment, TransactionStatus
 from myapp.Models.Partner_models import Partner, PartnerLedgerEntry, PartnerShare
 from myapp.Models.Expense_models import Expense
+from myapp.Utils.date_range import local_day_end_exclusive, local_day_start
 from myapp.Utils.permissions import IsAdmin
 
 
@@ -106,19 +107,14 @@ def _build_filters(request):
 
 
 def _created_range(date_from, date_to):
-    """Aware datetime bounds equal to `created_at__date` between the two
-    dates (inclusive) in the current time zone.
+    """Half-open created_at bounds for the report window (see
+    myapp.Utils.date_range): start of `date_from` up to, not including,
+    the start of the day after `date_to`, in Karachi time.
 
-    Filtering `created_at__date__gte/lte` casts every row's timestamp to a
-    date, so the database can't use the created_at index and scans the
-    whole table on every query — a one-week report cost as much as a
-    full-year one (#12). A plain range on created_at gives the same rows.
+    Filtering `created_at__date__gte/lte` cast every row's timestamp to a
+    date, so the database couldn't use the created_at index (#12).
     """
-    tz = timezone.get_current_timezone()
-    start = timezone.make_aware(datetime.combine(date_from, datetime.min.time()), tz)
-    end = timezone.make_aware(
-        datetime.combine(date_to + timedelta(days=1), datetime.min.time()), tz)
-    return start, end
+    return local_day_start(date_from), local_day_end_exclusive(date_to)
 
 
 def _payments_qs(filters):
