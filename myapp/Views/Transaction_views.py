@@ -58,6 +58,14 @@ from myapp.notifications.services import (
 
 log = logging.getLogger(__name__)
 
+# Customer dashboard "Pending in foreign currency": payments whose foreign
+# amount hasn't been turned into PKR for the customer yet (#2). Same set as
+# the dashboard's own fallback (PENDING_STATUSES in CustomerDashboard.jsx).
+CUSTOMER_PENDING_STATUSES = (
+    TransactionStatus.SUBMITTED, TransactionStatus.UNDER_REVIEW,
+    TransactionStatus.VERIFIED, TransactionStatus.ON_HOLD,
+)
+
 
 # ---------- helpers ----------
 
@@ -575,12 +583,29 @@ class IncomingPaymentViewSet(viewsets.ModelViewSet):
         ]
 
         if is_customer:
+            # Foreign currency not yet turned into PKR for the customer
+            # (same filters as the rest of the summary). submitted_by_currency
+            # stays "everything sent except rejected" for the Total sent card.
+            pending_rows = qs.filter(status__in=CUSTOMER_PENDING_STATUSES).values(
+                "currency_id").annotate(total=Sum("amount"), count=Count("id"))
+            pending_by_currency = {
+                r["currency_id"]: {"total": float(r["total"] or 0), "count": r["count"]}
+                for r in pending_rows
+            }
+            # "Total transferred to you (Lifetime)": every completed payment
+            # of this customer, ignoring the dashboard's date/currency/status
+            # filters. `transferred` above stays filtered (PKR received card).
+            transferred_lifetime = IncomingPayment.objects.filter(
+                customer=request.user, status=TransactionStatus.COMPLETED,
+            ).aggregate(v=Sum("net_pkr"))["v"] or Decimal("0")
             return Response({
                 "total_count": total_count,
                 "submitted_total": float(submitted_total),
                 "submitted_by_currency": submitted_by_currency,
+                "pending_by_currency": pending_by_currency,
                 "gross_pkr_received": float(gross_pkr_received),
                 "transferred": float(transferred),
+                "transferred_lifetime": float(transferred_lifetime),
                 "pending": status_counts["pending"] or 0,
                 "completed": status_counts["completed"] or 0,
                 "rejected": status_counts["rejected"] or 0,
