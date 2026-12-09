@@ -32,6 +32,7 @@ from io import StringIO
 from django.db.models import Sum, Count, F, DecimalField, Q
 from django.db.models.functions import TruncDay, TruncWeek, TruncMonth, TruncYear
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -104,16 +105,30 @@ def _build_filters(request):
     }
 
 
+def _created_range(date_from, date_to):
+    """Aware datetime bounds equal to `created_at__date` between the two
+    dates (inclusive) in the current time zone.
+
+    Filtering `created_at__date__gte/lte` casts every row's timestamp to a
+    date, so the database can't use the created_at index and scans the
+    whole table on every query — a one-week report cost as much as a
+    full-year one (#12). A plain range on created_at gives the same rows.
+    """
+    tz = timezone.get_current_timezone()
+    start = timezone.make_aware(datetime.combine(date_from, datetime.min.time()), tz)
+    end = timezone.make_aware(
+        datetime.combine(date_to + timedelta(days=1), datetime.min.time()), tz)
+    return start, end
+
+
 def _payments_qs(filters):
     """Build the IncomingPayment queryset with filters applied."""
     qs = IncomingPayment.objects.all()
 
     # Date bounds based on created_at (most meaningful — when the payment
     # was recorded). If you prefer completed_at, swap here.
-    qs = qs.filter(
-        created_at__date__gte=filters["date_from"],
-        created_at__date__lte=filters["date_to"],
-    )
+    start, end = _created_range(filters["date_from"], filters["date_to"])
+    qs = qs.filter(created_at__gte=start, created_at__lt=end)
 
     if filters["currency"] and filters["currency"] != "all":
         qs = qs.filter(currency_id=filters["currency"])
@@ -132,10 +147,9 @@ def _payments_qs(filters):
 def _partner_ledger_qs(filters):
     """Build the PartnerLedgerEntry queryset with filters applied."""
     qs = PartnerLedgerEntry.objects.select_related("partner", "payment")
-    qs = qs.filter(
-        payment__created_at__date__gte=filters["date_from"],
-        payment__created_at__date__lte=filters["date_to"],
-    )
+    start, end = _created_range(filters["date_from"], filters["date_to"])
+    qs = qs.filter(payment__created_at__gte=start,
+                   payment__created_at__lt=end)
     if filters["currency"] and filters["currency"] != "all":
         qs = qs.filter(payment__currency_id=filters["currency"])
     if filters["customer"]:
