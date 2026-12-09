@@ -85,9 +85,9 @@ import csv
 import io
 from datetime import date as _date
 from decimal import Decimal
+from types import SimpleNamespace
 
-from django.db.models import DateField, Q
-from django.db.models.functions import Coalesce, TruncDate
+from django.db.models import F, Q
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -102,6 +102,7 @@ from myapp.Models.InternalTx_models import (
 from myapp.Models.Transaction_models import (
     IncomingPayment, OutgoingPKRTransfer, TransactionStatus,
 )
+from myapp.Utils.date_range import local_day_end_exclusive, local_day_start
 
 # ── Entry types ───────────────────────────────────────────────────────
 TYPE_CUSTOMER   = "customer_payment"
@@ -219,15 +220,19 @@ def _customer_entries(f, method_map):
     elif f["status"] != "all":
         qs = qs.filter(status=f["status"])
 
+    # created_at is compared with local day bounds, not created_at__date,
+    # so the database can use its index (see myapp.Utils.date_range).
     if f["date_from"]:
         qs = qs.filter(
             Q(occurred_on__gte=f["date_from"])
-            | Q(occurred_on__isnull=True, created_at__date__gte=f["date_from"])
+            | Q(occurred_on__isnull=True,
+                created_at__gte=local_day_start(f["date_from"]))
         )
     if f["date_to"]:
         qs = qs.filter(
             Q(occurred_on__lte=f["date_to"])
-            | Q(occurred_on__isnull=True, created_at__date__lte=f["date_to"])
+            | Q(occurred_on__isnull=True,
+                created_at__lt=local_day_end_exclusive(f["date_to"]))
         )
 
     if f["acct_id"] is not None or f["acct_unassigned"]:
@@ -293,6 +298,41 @@ def _customer_entries(f, method_map):
     return out
 
 
+# Columns the statement needs from InternalTransaction, and the small
+# related tables it reads labels from. Loading these as values() rows plus
+# one in-memory lookup per related table is much faster than building a
+# full model instance (and 5 joined instances) for every row (#8).
+_ITX_FIELDS = (
+    "id", "source_type", "destination_type", "created_at", "occurred_on",
+    "method", "reference", "description", "amount", "currency_id",
+    "fee_amount", "pk_amount_pkr", "card_profit_pkr", "pk_conversion_rate",
+    "pk_fee_amount", "source_usa_bank_id", "source_credit_card_id",
+    "dest_usa_bank_id", "dest_vendor_id", "dest_pk_bank_id",
+)
+_ITX_RELATED = ("source_usa_bank", "source_credit_card",
+                "dest_usa_bank", "dest_vendor", "dest_pk_bank")
+
+
+def _light_internal_rows(qs):
+    """Yield lightweight rows with the same attributes the entry builder
+    reads from an InternalTransaction (incl. related objects)."""
+    lookups = {}
+    for name in _ITX_RELATED:
+        model = InternalTransaction._meta.get_field(name).related_model
+        if model not in lookups:
+            lookups[model] = model.objects.in_bulk()
+    related = [
+        (name, f"{name}_id",
+         lookups[InternalTransaction._meta.get_field(name).related_model])
+        for name in _ITX_RELATED
+    ]
+    for row in qs.values(*_ITX_FIELDS):
+        tx = SimpleNamespace(**row)
+        for name, fk, table in related:
+            setattr(tx, name, table.get(getattr(tx, fk)))
+        yield tx
+
+
 def _internal_entries(f, card_bank_map=None):
     """InternalTransaction → OUT leg on source, IN leg on destination."""
     card_bank_map = card_bank_map or {}
@@ -306,10 +346,7 @@ def _internal_entries(f, card_bank_map=None):
         if b["id"] == f["acct_id"]
     ] if f["acct_kind"] == "usa" and f["acct_id"] is not None else []
 
-    qs = InternalTransaction.objects.select_related(
-        "source_usa_bank", "source_credit_card",
-        "dest_usa_bank", "dest_vendor", "dest_pk_bank",
-    )
+    qs = InternalTransaction.objects.all()
     if f["date_from"]:
         qs = qs.filter(occurred_on__gte=f["date_from"])
     if f["date_to"]:
@@ -364,7 +401,7 @@ def _internal_entries(f, card_bank_map=None):
         return TYPE_TRANSFER
 
     out = []
-    for tx in qs:
+    for tx in _light_internal_rows(qs):
         etype = entry_type(tx)
         if etype not in f["types"]:
             continue
@@ -526,16 +563,23 @@ def _pkr_payout_entries(f):
     if f["method"] and f["method"] not in ("other", "wire"):
         return []
 
-    qs = OutgoingPKRTransfer.objects.select_related(
-        "customer_bank_account", "customer_bank_account__bank",
-        "customer_bank_account__customer",
-    ).annotate(
-        effective_date=Coalesce("transfer_date", TruncDate("sent_at"), output_field=DateField()),
-    )
+    # The payout's date is transfer_date, or the local date of sent_at when
+    # it has none. Same rows as filtering Coalesce(transfer_date,
+    # TruncDate(sent_at)), but sent_at is compared with local day bounds
+    # so its index can be used (see myapp.Utils.date_range).
+    qs = OutgoingPKRTransfer.objects.all()
     if f["date_from"]:
-        qs = qs.filter(effective_date__gte=f["date_from"])
+        qs = qs.filter(
+            Q(transfer_date__gte=f["date_from"])
+            | Q(transfer_date__isnull=True,
+                sent_at__gte=local_day_start(f["date_from"]))
+        )
     if f["date_to"]:
-        qs = qs.filter(effective_date__lte=f["date_to"])
+        qs = qs.filter(
+            Q(transfer_date__lte=f["date_to"])
+            | Q(transfer_date__isnull=True,
+                sent_at__lt=local_day_end_exclusive(f["date_to"]))
+        )
     if f["q"]:
         qs = qs.filter(
             Q(reference__icontains=f["q"])
@@ -543,15 +587,17 @@ def _pkr_payout_entries(f):
             | Q(customer_bank_account__holder_name__icontains=f["q"])
         )
 
+    rows = qs.values(
+        "id", "transfer_date", "sent_at", "amount_pkr", "reference",
+        "bank_transaction_id",
+        holder_name=F("customer_bank_account__holder_name"),
+        bank_name=F("customer_bank_account__bank__name"),
+    )
     out = []
-    for t in qs:
-        cba = t.customer_bank_account
-        holder = getattr(cba, "holder_name", "") or "Customer"
-        bank_name = ""
-        try:
-            bank_name = cba.bank.name if cba and cba.bank_id else ""
-        except Exception:
-            bank_name = ""
+    for r in rows:
+        t = SimpleNamespace(**r)
+        holder = t.holder_name or "Customer"
+        bank_name = t.bank_name or ""
         entry_date = (t.transfer_date or t.sent_at.date()).isoformat()
         out.append({
             "id": f"pkr:{t.id}",
@@ -691,7 +737,22 @@ def _summarise(entries):
     }
 
 
-def _account_rail(f, method_map, card_bank_map=None):
+def _rail_filters(f):
+    """The filters the account rail uses: only the date window and status."""
+    return {**f, "acct_kind": "all", "acct_id": None,
+            "acct_unassigned": False, "direction": "all",
+            "types": set(ALL_TYPES), "method": "", "q": ""}
+
+
+def _build_entries(f, method_map, card_bank_map):
+    return (
+        _customer_entries(f, method_map)
+        + _internal_entries(f, card_bank_map)
+        + _pkr_payout_entries(f)
+    )
+
+
+def _account_rail(f, method_map, card_bank_map=None, entries=None):
     """Every selectable account + its in/out totals for the current window.
 
     Rail totals deliberately ignore the account/direction/type filters
@@ -700,14 +761,8 @@ def _account_rail(f, method_map, card_bank_map=None):
     change because you selected a different chip.
     """
     card_bank_map = card_bank_map or {}
-    rail_f = {**f, "acct_kind": "all", "acct_id": None,
-              "acct_unassigned": False, "direction": "all",
-              "types": set(ALL_TYPES), "method": "", "q": ""}
-    entries = (
-        _customer_entries(rail_f, method_map)
-        + _internal_entries(rail_f, card_bank_map)
-        + _pkr_payout_entries(rail_f)
-    )
+    if entries is None:
+        entries = _build_entries(_rail_filters(f), method_map, card_bank_map)
 
     # Map a card id → its matched USA bank id so the bank chip totals
     # include card spend on a card named after it.
@@ -810,11 +865,11 @@ def bank_statement(request):
     method_map = _method_map()
     card_bank_map = _card_bank_map()
 
-    entries = (
-        _customer_entries(f, method_map)
-        + _internal_entries(f, card_bank_map)
-        + _pkr_payout_entries(f)
-    )
+    # With no account/direction/type/method/search filter the list and the
+    # account rail need exactly the same entries, so build them once (#8).
+    rail_f = _rail_filters(f)
+    entries = _build_entries(f, method_map, card_bank_map)
+    rail_entries = entries if rail_f == f else None
     # Newest first; datetime breaks same-day ties so order is stable.
     entries.sort(key=lambda e: (e["date"], e["datetime"]), reverse=True)
 
@@ -827,7 +882,7 @@ def bank_statement(request):
         return resp
 
     summary = _summarise(entries)
-    accounts = _account_rail(f, method_map, card_bank_map)
+    accounts = _account_rail(f, method_map, card_bank_map, entries=rail_entries)
 
     try:
         page = max(int(request.query_params.get("page", 1)), 1)

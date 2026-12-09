@@ -32,6 +32,7 @@ from io import StringIO
 from django.db.models import Sum, Count, F, DecimalField, Q
 from django.db.models.functions import TruncDay, TruncWeek, TruncMonth, TruncYear
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -39,6 +40,7 @@ from rest_framework.response import Response
 from myapp.Models.Transaction_models import IncomingPayment, TransactionStatus
 from myapp.Models.Partner_models import Partner, PartnerLedgerEntry, PartnerShare
 from myapp.Models.Expense_models import Expense
+from myapp.Utils.date_range import local_day_end_exclusive, local_day_start
 from myapp.Utils.permissions import IsAdmin
 
 
@@ -104,16 +106,25 @@ def _build_filters(request):
     }
 
 
+def _created_range(date_from, date_to):
+    """Half-open created_at bounds for the report window (see
+    myapp.Utils.date_range): start of `date_from` up to, not including,
+    the start of the day after `date_to`, in Karachi time.
+
+    Filtering `created_at__date__gte/lte` cast every row's timestamp to a
+    date, so the database couldn't use the created_at index (#12).
+    """
+    return local_day_start(date_from), local_day_end_exclusive(date_to)
+
+
 def _payments_qs(filters):
     """Build the IncomingPayment queryset with filters applied."""
     qs = IncomingPayment.objects.all()
 
     # Date bounds based on created_at (most meaningful — when the payment
     # was recorded). If you prefer completed_at, swap here.
-    qs = qs.filter(
-        created_at__date__gte=filters["date_from"],
-        created_at__date__lte=filters["date_to"],
-    )
+    start, end = _created_range(filters["date_from"], filters["date_to"])
+    qs = qs.filter(created_at__gte=start, created_at__lt=end)
 
     if filters["currency"] and filters["currency"] != "all":
         qs = qs.filter(currency_id=filters["currency"])
@@ -132,10 +143,9 @@ def _payments_qs(filters):
 def _partner_ledger_qs(filters):
     """Build the PartnerLedgerEntry queryset with filters applied."""
     qs = PartnerLedgerEntry.objects.select_related("partner", "payment")
-    qs = qs.filter(
-        payment__created_at__date__gte=filters["date_from"],
-        payment__created_at__date__lte=filters["date_to"],
-    )
+    start, end = _created_range(filters["date_from"], filters["date_to"])
+    qs = qs.filter(payment__created_at__gte=start,
+                   payment__created_at__lt=end)
     if filters["currency"] and filters["currency"] != "all":
         qs = qs.filter(payment__currency_id=filters["currency"])
     if filters["customer"]:
