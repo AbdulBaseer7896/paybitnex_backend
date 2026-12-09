@@ -50,9 +50,14 @@ class ClientViewSet(viewsets.ModelViewSet):
         if not _is_customer(self.request):
             return Client.objects.none()
         qs = Client.objects.filter(customer=u)
-        # Exclude archived by default; `?include_archived=true` flips it.
+        # The list hides archived clients by default; `?include_archived=true`
+        # flips it. Detail actions (retrieve / update / restore / delete)
+        # always find the customer's own client, archived or not — otherwise
+        # "Restore" (PATCH is_archived=false) and editing an archived client
+        # returned 404.
         p = self.request.query_params
-        if p.get("include_archived") not in ("1", "true", "True", "yes"):
+        if (self.action == "list"
+                and p.get("include_archived") not in ("1", "true", "True", "yes")):
             qs = qs.exclude(is_archived=True)
         # Optional search across name / email / company.
         search = (p.get("search") or "").strip()
@@ -197,9 +202,13 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
         Lets a brand-new customer issue their first invoice without first
         visiting Settings → My Companies. Idempotent:
           - has companies → 200 with the primary (or first) one
-          - has none      → 201 with a new primary company built from
-                            the profile (name, email, phone, address)
-        The customer can edit or replace it later in Settings.
+          - has none      → the profile's details are checked against the
+                            same required fields as POST /companies/:
+              * all present → 201 with a new primary company
+              * any missing → 400 {"detail", "missing": [fields],
+                              "prefill": {profile values}} and nothing is
+                              created; the app opens the Add Company form
+                              pre-filled so the customer completes it.
         """
         if not _is_customer(request):
             return Response(
@@ -219,8 +228,18 @@ class CustomerCompanyViewSet(viewsets.ModelViewSet):
                     self.get_serializer(existing).data,
                     status=status.HTTP_200_OK,
                 )
+            prefill = _company_fields_from_profile(u)
+            ser = CustomerCompanySerializer(data=prefill, context={"request": request})
+            if not ser.is_valid():
+                return Response(
+                    {"detail": "Add your company details before the first "
+                               "invoice: " + ", ".join(sorted(ser.errors)) + ".",
+                     "missing": sorted(ser.errors),
+                     "prefill": prefill},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             obj = CustomerCompany.objects.create(
-                customer=u, is_primary=True, **_company_fields_from_profile(u),
+                customer=u, is_primary=True, **ser.validated_data,
             )
         AuditLog.record(
             user=u, action=AuditLog.ACTION_CREATE, target=obj,
@@ -896,6 +915,46 @@ def _build_and_cache_pdf(invoice, theme=None):
     return invoice.pdf_file
 
 
+def _requested_method_codes(request, d):
+    """Payment-method codes from `payment_methods` (list) or the legacy
+    single `payment_method`. None when the request mentions neither."""
+    codes = request.data.get("payment_methods")
+    if isinstance(codes, str):
+        codes = [codes]
+    if not codes and d.get("payment_method"):
+        codes = [d["payment_method"].code]
+    return codes
+
+
+def _allowed_methods(customer, codes):
+    """The requested methods the customer may use, in the order sent."""
+    from myapp.Models.Invoicing_models import CustomerAllowedPaymentMethod
+    from myapp.Models.Core_models import PaymentMethod
+
+    allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
+        customer=customer, payment_method__is_active=True,
+    ).values_list("payment_method_id", flat=True))
+    chosen = [
+        pm for pm in PaymentMethod.objects.filter(code__in=codes, is_active=True)
+        if pm.code in allowed_ids
+    ]
+    chosen.sort(key=lambda pm: codes.index(pm.code))
+    return chosen, allowed_ids
+
+
+def _payment_method_error(codes, chosen, allowed_ids):
+    """Error list for `payment_methods`, or None when at least one valid
+    method was chosen. Payment methods are required on every invoice."""
+    if chosen:
+        return None
+    if not allowed_ids:
+        return ["No payment method is enabled on your account. "
+                "Ask the PaidiX team to enable one."]
+    if not codes:
+        return ["Select at least one payment method."]
+    return ["None of these payment methods are enabled on your account."]
+
+
 class InvoiceViewSet(viewsets.ModelViewSet):
     """
     Customer invoice endpoints.
@@ -972,55 +1031,22 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── Resolve payment methods ──
-        # The create form now sends `payment_methods: [codes...]` for
-        # multi-method invoices, falling back to the single
-        # `payment_method` field for backward compatibility. We validate
-        # every requested code against the customer's allowed set, then
-        # if the resulting list is empty, fall through to the admin's
-        # global default (primary) so the invoice still has a payment
-        # section when possible.
-        from myapp.Models.Invoicing_models import (
-            CustomerAllowedPaymentMethod, InvoicePaymentMethod,
-        )
-        from myapp.Models.Core_models import PaymentMethod
+        # `action` and `due_date` are required by InvoiceSerializer.
+        # Payment methods: at least one allowed method must remain after
+        # dropping codes the customer can't use (no silent fallback).
+        from myapp.Models.Invoicing_models import InvoicePaymentMethod
 
-        requested_codes = request.data.get("payment_methods") or []
-        if (not requested_codes) and d.get("payment_method"):
-            requested_codes = [d["payment_method"].code]
-
-        allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
-            customer=request.user,
-            payment_method__is_active=True,
-        ).values_list("payment_method_id", flat=True))
-
-        # Keep only methods the customer has access to. We filter by
-        # the requested codes at the DB layer, then intersect with the
-        # customer's allowed set in Python — two separate lookups (code
-        # = PK string, allowed_ids = PK string set) so we can't fold
-        # them into a single filter() call anyway.
-        chosen_methods = [
-            pm for pm in PaymentMethod.objects.filter(
-                code__in=requested_codes,
-                is_active=True,
-            )
-            if pm.code in allowed_ids
-        ]
-        # Preserve the order the customer sent them in.
-        chosen_methods.sort(key=lambda pm: requested_codes.index(pm.code))
-
-        # Empty selection → cascade to admin global primary, else None.
-        if not chosen_methods:
-            fallback = _resolve_payment_method_for_invoice(
-                request.user, None,
-            )
-            if fallback:
-                chosen_methods = [fallback]
+        action_flag = d.pop("action")
+        requested_codes = _requested_method_codes(request, d) or []
+        chosen_methods, allowed_ids = _allowed_methods(request.user, requested_codes)
+        pm_error = _payment_method_error(requested_codes, chosen_methods, allowed_ids)
+        if pm_error:
+            return Response({"payment_methods": pm_error},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         # Legacy single FK — point it at the first method so existing
-        # reports / snapshots stay populated. None is fine if the
-        # customer has no methods granted and no admin default exists.
-        primary_method = chosen_methods[0] if chosen_methods else None
+        # reports / snapshots stay populated.
+        primary_method = chosen_methods[0]
 
         # ── Number + expiry ──
         number = _generate_invoice_number(d["company"])
@@ -1028,15 +1054,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         expires_at = (timezone.now() + timedelta(days=expiry_days)
                       if expiry_days else None)
 
-        # ── Due date default ──
-        # If the customer didn't set a due date, we don't want to
-        # leave the invoice with no payment deadline (rendering
-        # blank in the PDF and feeling unprofessional). Default to
-        # 14 days out, which matches Net-14 — a common accounting
-        # convention. Customers can always edit afterwards.
-        due_date_value = d.get("due_date")
-        if not due_date_value:
-            due_date_value = timezone.now().date() + timedelta(days=14)
+        due_date_value = d["due_date"]   # required by InvoiceSerializer
 
         # ── Totals ──
         line_items_data = d.pop("line_items", [])
@@ -1045,9 +1063,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         )
 
         # ── Draft vs send ──
-        # Client may pass action="draft" | "create" | "send" (default
-        # "send"). Draft skips email dispatch entirely.
-        action_flag = (request.data.get("action") or "send").lower()
+        # action is "draft" | "create" | "send" (required, checked above).
+        # Draft and create skip email dispatch entirely.
         initial_status = (InvoiceStatus.DRAFT if action_flag == "draft"
                           else InvoiceStatus.DRAFT)   # we flip to sent after emails fire
 
@@ -1158,39 +1175,29 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Company does not belong to you."},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        # Resolve payment methods — mirrors the create() logic exactly.
-        from myapp.Models.Invoicing_models import (
-            CustomerAllowedPaymentMethod, InvoicePaymentMethod,
-        )
-        from myapp.Models.Core_models import PaymentMethod
+        # Resolve payment methods — same rules as create(). Leaving them
+        # out keeps the current ones; if they are sent, at least one
+        # allowed method must remain (an empty list is rejected).
+        from myapp.Models.Invoicing_models import InvoicePaymentMethod
 
-        requested_codes = request.data.get("payment_methods")
-        if requested_codes is None and d.get("payment_method"):
-            requested_codes = [d["payment_method"].code]
-        # None means "client didn't mention them" — keep existing.
-        # Empty list means "client wants to clear them" — honour that.
-        if requested_codes is not None:
-            allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
-                customer=request.user,
-                payment_method__is_active=True,
-            ).values_list("payment_method_id", flat=True))
-            chosen_methods = [
-                pm for pm in PaymentMethod.objects.filter(
-                    code__in=requested_codes, is_active=True,
-                )
-                if pm.code in allowed_ids
-            ]
-            chosen_methods.sort(
-                key=lambda pm: requested_codes.index(pm.code),
+        d.pop("action", None)   # only meaningful on create
+        mentioned = ("payment_methods" in request.data
+                     or d.get("payment_method") is not None)
+        if mentioned:
+            requested_codes = _requested_method_codes(request, d) or []
+            chosen_methods, allowed_ids = _allowed_methods(
+                request.user, requested_codes,
             )
-            if not chosen_methods:
-                fallback = _resolve_payment_method_for_invoice(
-                    request.user, None,
-                )
-                if fallback:
-                    chosen_methods = [fallback]
+            pm_error = _payment_method_error(
+                requested_codes, chosen_methods, allowed_ids,
+            )
+            if pm_error:
+                return Response({"payment_methods": pm_error},
+                                status=status.HTTP_400_BAD_REQUEST)
         else:
             chosen_methods = None   # sentinel — don't touch
+        # due_date: required on PUT, can't be cleared on PATCH — both
+        # enforced by InvoiceSerializer.
 
         # Line items.
         line_items_data = d.pop("line_items", None)
@@ -1312,6 +1319,10 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if invoice.customer_id != request.user.id:
             return Response({"detail": "Forbidden."},
                             status=status.HTTP_403_FORBIDDEN)
+        if invoice.status == InvoiceStatus.VOID:
+            # Its share link no longer works, so there is nothing to send.
+            return Response({"detail": "A voided invoice can't be sent."},
+                            status=status.HTTP_400_BAD_REQUEST)
         # Refresh letterhead/payment snapshots so a logo or QR added
         # after issue time shows up in the emailed PDF. Client snapshot
         # is intentionally NOT refreshed — that's meant to stay frozen.
@@ -1583,6 +1594,65 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             "draft_count":      agg.get("draft_count") or 0,
             "void_count":       agg.get("void_count") or 0,
         })
+
+    @action(detail=False, methods=["get"], url_path="export.csv")
+    def export_csv(self, request):
+        """GET /invoicing/invoices/export.csv  (item #70)
+
+        The customer's invoices as CSV, with exactly the list's filters
+        (?date_from=, ?date_to=, ?client=, ?company=, ?payment_method=,
+        ?status=, ?search=), so the rows match the list and the totals
+        match /invoices/stats/ for the same query string. Void invoices are
+        included with status "Void" (stats leave them out of the totals).
+        Client / company names come from the invoice's own snapshot, i.e.
+        what was printed on it.
+        """
+        from myapp.Views.Transaction_views import (
+            _csv_text, _csv_id, _csv_date, _csv_datetime, _csv_num,
+            _csv_stream_response, _csv_filename_date,
+        )
+
+        if not _is_customer(request):
+            return Response({"detail": "Only customers have invoices."},
+                            status=status.HTTP_403_FORBIDDEN)
+        qs = self.get_queryset().select_related("payment_method").prefetch_related(None)
+        labels = dict(InvoiceStatus.CHOICES)
+        header = [
+            "Invoice number", "Issue date", "Due date",
+            "Client", "Client company", "Client email", "Issued by (company)",
+            "Status", "Currency", "Subtotal", "Tax %", "Tax", "Total",
+            "Payment method", "Sent at", "Paid at",
+        ]
+
+        def row_for(inv):
+            client = inv.client_snapshot or {}
+            company = inv.company_snapshot or {}
+            method = (inv.payment_method_snapshot or {}).get("label") or (
+                inv.payment_method.label if inv.payment_method else "")
+            return [
+                _csv_id(inv.number),
+                _csv_date(inv.issue_date),
+                _csv_date(inv.due_date),
+                _csv_text(client.get("name", "")),
+                _csv_text(client.get("company_name", "")),
+                _csv_text(client.get("email", "")),
+                _csv_text(company.get("name", "")),
+                labels.get(inv.status, inv.status),
+                inv.currency_code,
+                _csv_num(inv.subtotal),
+                _csv_num(inv.tax_percent),
+                _csv_num(inv.tax_amount),
+                _csv_num(inv.total),
+                _csv_text(method),
+                _csv_datetime(inv.sent_to_client_at),
+                _csv_datetime(inv.paid_at),
+            ]
+
+        return _csv_stream_response(
+            header,
+            (row_for(inv) for inv in qs.iterator(chunk_size=500)),
+            f"my-invoices-{_csv_filename_date()}.csv",
+        )
 
     def _send_emails(self, invoice):
         """Send PDF + share link to client and BCC the customer."""

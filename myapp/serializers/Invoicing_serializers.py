@@ -2,6 +2,7 @@
 import logging
 import re
 
+from django.db import models
 from rest_framework import serializers
 
 from myapp.Models.Invoicing_models import Client, CustomerCompany
@@ -72,6 +73,27 @@ def _cloudinary_attachment_url(url, filename):
     return url.replace("/upload/", f"/upload/fl_attachment:{safe}/", 1)
 
 
+def _required_text(*names):
+    """extra_kwargs that make text fields required and non-blank.
+
+    The model columns stay blank=True (no migration, old rows untouched);
+    the API is where the rule is enforced. On PATCH, DRF skips `required`,
+    so a partial update may leave a field out but can never blank it.
+    """
+    return {n: {"required": True, "allow_blank": False} for n in names}
+
+
+# Client: everything except company_name (and the private notes) is required.
+CLIENT_REQUIRED_FIELDS = ("name", "email", "phone", "address")
+
+# Company letterhead: everything except website, address_line2, tax_id, logo,
+# invoice_number_prefix and invoice_link_expiry_days is required.
+COMPANY_REQUIRED_FIELDS = (
+    "name", "email", "phone",
+    "address_line1", "city", "state", "postal_code", "country",
+)
+
+
 class ClientSerializer(serializers.ModelSerializer):
     class Meta:
         model = Client
@@ -83,6 +105,7 @@ class ClientSerializer(serializers.ModelSerializer):
             "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+        extra_kwargs = _required_text(*CLIENT_REQUIRED_FIELDS)
 
 
 class CustomerCompanySerializer(serializers.ModelSerializer):
@@ -117,6 +140,7 @@ class CustomerCompanySerializer(serializers.ModelSerializer):
             "next_invoice_number",   # server increments on invoice creation
             "logo_url",
         ]
+        extra_kwargs = _required_text(*COMPANY_REQUIRED_FIELDS)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -229,13 +253,23 @@ class CustomerAllowedPaymentMethodSerializer(serializers.ModelSerializer):
 # ──────────────────────────────────────────────────────────────────────
 
 from decimal import Decimal
-from myapp.Models.Invoicing_models import Invoice, InvoiceLineItem
+from myapp.Models.Invoicing_models import Invoice, InvoiceLineItem, InvoiceStatus
 
 
 class InvoiceLineItemSerializer(serializers.ModelSerializer):
     total = serializers.DecimalField(
         max_digits=12, decimal_places=2, read_only=True,
     )
+
+    def validate_quantity(self, value):
+        """Item counts are whole numbers, 1 or more.
+
+        Checked on write only: invoices saved earlier with a decimal
+        quantity (e.g. 1.41) are left exactly as issued.
+        """
+        if value is None or value < 1 or value != value.to_integral_value():
+            raise serializers.ValidationError(self.Meta._QTY_MSG)
+        return value
 
     class Meta:
         model = InvoiceLineItem
@@ -244,6 +278,20 @@ class InvoiceLineItemSerializer(serializers.ModelSerializer):
             "quantity", "unit_price", "total",
         ]
         read_only_fields = ["id", "total"]
+        # Required: a missing quantity used to fall back to 0.
+        _QTY_MSG = "Quantity must be a whole number (1 or more)."
+        extra_kwargs = {"quantity": {
+            "required": True,
+            "error_messages": {"required": _QTY_MSG, "null": _QTY_MSG,
+                               "invalid": _QTY_MSG},
+        }}
+
+
+class InvoiceAction(models.TextChoices):
+    """What POST /invoices/ does after saving (`action`, required)."""
+    DRAFT = "draft", "Save as draft"
+    CREATE = "create", "Create without sending"
+    SEND = "send", "Create and email the client"
 
 
 class InvoiceSerializer(serializers.ModelSerializer):
@@ -255,6 +303,15 @@ class InvoiceSerializer(serializers.ModelSerializer):
     record at create time.
     """
     line_items = InvoiceLineItemSerializer(many=True)
+    # Required on create (see __init__; not a model field). The
+    # error lists the choices from InvoiceAction, so it can't drift.
+    action = serializers.ChoiceField(
+        choices=InvoiceAction.choices, write_only=True, required=False,
+        error_messages={"invalid_choice": (
+            '"{input}" is not a valid choice. Use '
+            + ", ".join(InvoiceAction.values) + "."
+        )},
+    )
     public_url = serializers.SerializerMethodField()
     pdf_url = serializers.SerializerMethodField()
     pdf_download_url = serializers.SerializerMethodField()
@@ -288,6 +345,15 @@ class InvoiceSerializer(serializers.ModelSerializer):
     client_name = serializers.CharField(source="client.name", read_only=True)
     company_name = serializers.CharField(source="company.name", read_only=True)
     payment_method_label = serializers.SerializerMethodField()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # A voided invoice's public link no longer works (the public view
+        # returns 410), so don't hand it out at all.
+        if instance.status == InvoiceStatus.VOID:
+            data["public_url"] = None
+            data["share_token"] = None
+        return data
 
     def get_public_url(self, obj):
         req = self.context.get("request")
@@ -439,6 +505,12 @@ class InvoiceSerializer(serializers.ModelSerializer):
         # Non-S3 fallback — same as inline URL; browser will decide.
         return self.get_payment_proof_url(obj)
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # `action` is required when creating, ignored when editing a draft.
+        if self.instance is None and "action" in self.fields:
+            self.fields["action"].required = True
+
     class Meta:
         model = Invoice
         fields = [
@@ -466,7 +538,17 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "payment_proof_download_url",
             "payment_proof_filename",
             "created_at", "updated_at",
+            "action",
         ]
+        # due_date is required: a create or PUT must send it, a PATCH may
+        # leave it out but can't clear it (no default due date any more).
+        extra_kwargs = {"due_date": {
+            "required": True, "allow_null": False,
+            # Shown under the field by the app, so say it plainly.
+            "error_messages": {"required": "Due date is required.",
+                               "null": "Due date is required.",
+                               "invalid": "Enter the due date as YYYY-MM-DD."},
+        }}
         read_only_fields = [
             "id", "number",
             "customer",

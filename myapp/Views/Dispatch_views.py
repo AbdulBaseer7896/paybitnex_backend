@@ -31,9 +31,8 @@ from myapp.Models.Dispatch_models import (
 )
 from myapp.Models.Invoicing_models import (
     Client, CustomerCompany, Invoice, InvoiceLineItem,
-    InvoiceStatus, InvoicePaymentMethod, CustomerAllowedPaymentMethod,
+    InvoiceStatus, InvoicePaymentMethod,
 )
-from myapp.Models.Core_models import PaymentMethod
 
 from myapp.serializers.Dispatch_serializers import (
     DispatchCompanySerializer, DispatchDriverSerializer,
@@ -539,37 +538,24 @@ class DispatchViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Resolve payment methods — same logic as InvoiceViewSet.create.
-        # We import the helpers from Invoicing_views lazily to avoid
-        # circular imports.
+        # Payment methods — the same rules as InvoiceViewSet.create: at
+        # least one method the customer is allowed to use, no fallback to
+        # the admin default. Helpers are imported lazily to avoid circular
+        # imports.
         from myapp.Views.Invoicing_views import (
             _generate_invoice_number, _compute_totals,
             _snapshot_client, _snapshot_company, _snapshot_payment_method,
-            _resolve_payment_method_for_invoice, _build_and_cache_pdf,
+            _build_and_cache_pdf,
+            _allowed_methods, _payment_method_error,
         )
 
         requested_codes = d.get("payment_method_codes") or []
-        allowed_ids = set(CustomerAllowedPaymentMethod.objects.filter(
-            customer=request.user,
-            payment_method__is_active=True,
-        ).values_list("payment_method_id", flat=True))
-        chosen_methods = [
-            pm for pm in PaymentMethod.objects.filter(
-                code__in=requested_codes,
-                is_active=True,
-            )
-            if pm.code in allowed_ids
-        ]
-        chosen_methods.sort(key=lambda pm: requested_codes.index(pm.code))
-
-        if not chosen_methods:
-            fallback = _resolve_payment_method_for_invoice(
-                request.user, None,
-            )
-            if fallback:
-                chosen_methods = [fallback]
-
-        primary_method = chosen_methods[0] if chosen_methods else None
+        chosen_methods, allowed_ids = _allowed_methods(request.user, requested_codes)
+        pm_error = _payment_method_error(requested_codes, chosen_methods, allowed_ids)
+        if pm_error:
+            return Response({"payment_method_codes": pm_error},
+                            status=status.HTTP_400_BAD_REQUEST)
+        primary_method = chosen_methods[0]
 
         # Build a one-line item describing the dispatch fee.
         line_items = [{
@@ -593,12 +579,8 @@ class DispatchViewSet(viewsets.ModelViewSet):
         expires_at = (timezone.now() + timedelta(days=expiry_days)
                       if expiry_days else None)
 
-        # Default the due date to 14 days from today when blank —
-        # same Net-14 convention as the regular invoice flow. Keeps
-        # generated invoices from going out with no deadline.
-        due_date_value = d.get("due_date")
-        if not due_date_value:
-            due_date_value = timezone.now().date() + timedelta(days=14)
+        # Required by DispatchToInvoiceSerializer, as on a normal invoice.
+        due_date_value = d["due_date"]
 
         invoice = Invoice.objects.create(
             customer=request.user,

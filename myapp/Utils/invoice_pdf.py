@@ -109,6 +109,13 @@ THEMES = {
 T = THEMES["light"]
 
 
+
+def _fmt_qty(q):
+    """Whole quantities print as "2"; an older decimal one keeps "1.41"."""
+    from decimal import Decimal
+    q = Decimal(str(q or 0))
+    return f"{q:,.0f}" if q == q.to_integral_value() else f"{q:,.2f}"
+
 def _c(key):
     """Color lookup shorthand — keeps callsites terse."""
     return T[key]
@@ -504,7 +511,7 @@ def _build_story(invoice, styles):
                 "idx", parent=styles["InvMuted"], alignment=TA_LEFT,
             )),
             name_cell,
-            Paragraph(f"{li.quantity:,.2f}", ParagraphStyle(
+            Paragraph(_fmt_qty(li.quantity), ParagraphStyle(
                 "qty", parent=styles["InvMuted"], alignment=TA_RIGHT,
             )),
             Paragraph(
