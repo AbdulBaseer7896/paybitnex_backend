@@ -23,7 +23,8 @@ INVOICES = "/api/v1/invoicing/invoices/"
 )
 @mock.patch("myapp.Views.Invoicing_views._build_and_cache_pdf", lambda *a, **k: None)
 @mock.patch("myapp.Views.Invoicing_views.InvoiceViewSet._send_emails", lambda *a, **k: [])
-class InvoiceRequiredFieldsTests(APITestCase):
+class _InvoiceTestBase(APITestCase):
+    """Customer, client, company and allowed methods; no tests of its own."""
     def setUp(self):
         self.user = User.objects.create_user(
             email="inv@example.com", password="Pass12345!",
@@ -56,6 +57,15 @@ class InvoiceRequiredFieldsTests(APITestCase):
         data.update(over)
         return {k: v for k, v in data.items() if v is not ...}
 
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}},
+)
+@mock.patch("myapp.Views.Invoicing_views._build_and_cache_pdf", lambda *a, **k: None)
+@mock.patch("myapp.Views.Invoicing_views.InvoiceViewSet._send_emails", lambda *a, **k: [])
+class InvoiceRequiredFieldsTests(_InvoiceTestBase):
     # ── create ────────────────────────────────────────────────────────
     def test_full_body_creates_for_every_action(self):
         for action in ("draft", "create", "send"):
@@ -163,3 +173,81 @@ class InvoiceRequiredFieldsTests(APITestCase):
         resp = self.client.put(f"{INVOICES}{iid}/", body, format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("due_date", resp.json())
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}},
+)
+@mock.patch("myapp.Views.Invoicing_views._build_and_cache_pdf", lambda *a, **k: None)
+@mock.patch("myapp.Views.Invoicing_views.InvoiceViewSet._send_emails", lambda *a, **k: [])
+class QuantityAndVoidTests(_InvoiceTestBase):
+    """Senior feedback: whole-number quantities; void invoices have no link."""
+
+    def _line(self, qty):
+        return [{"name": "Work", "quantity": qty, "unit_price": "12"}]
+
+    @staticmethod
+    def _first_line_error(body):
+        # DRF reports nested list errors as {"0": {...}} (or a list).
+        errs = body["line_items"]
+        return errs["0"] if isinstance(errs, dict) else errs[0]
+
+    # ── quantity ───────────────────────────────────────────────────────
+    def test_whole_quantities_accepted(self):
+        for qty in (1, "2", "3.00", 10):
+            resp = self.client.post(INVOICES, self.body(line_items=self._line(qty)), format="json")
+            self.assertEqual(resp.status_code, 201, (qty, resp.content))
+
+    def test_decimal_zero_negative_or_missing_quantity_rejected(self):
+        for qty in ("1.41", "0.5", 0, -2, ...):
+            line = self._line(qty) if qty is not ... else [{"name": "Work", "unit_price": "12"}]
+            resp = self.client.post(INVOICES, self.body(line_items=line), format="json")
+            self.assertEqual(resp.status_code, 400, qty)
+            self.assertIn("quantity", self._first_line_error(resp.json()), qty)
+        self.assertFalse(Invoice.objects.exists())
+        msg = self._first_line_error(self.client.post(
+            INVOICES, self.body(line_items=self._line("1.41")), format="json").json())["quantity"]
+        self.assertEqual(msg, ["Quantity must be a whole number (1 or more)."])
+
+    def test_draft_edit_needs_whole_quantity_old_data_untouched(self):
+        from myapp.Models.Invoicing_models import InvoiceLineItem
+        iid = self.client.post(INVOICES, self.body(), format="json").json()["id"]
+        # an invoice saved before the rule, with a decimal quantity
+        InvoiceLineItem.objects.filter(invoice_id=iid).update(quantity="1.41")
+        got = self.client.get(f"{INVOICES}{iid}/").json()["line_items"][0]["quantity"]
+        self.assertEqual(got, "1.41")                       # still shown as issued
+        ok = self.client.patch(f"{INVOICES}{iid}/", {"notes": "x"}, format="json")
+        self.assertEqual(ok.status_code, 200, ok.content)  # other edits still work
+        bad = self.client.patch(f"{INVOICES}{iid}/", {"line_items": self._line("1.41")}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        good = self.client.patch(f"{INVOICES}{iid}/", {"line_items": self._line(2)}, format="json")
+        self.assertEqual(good.status_code, 200, good.content)
+        self.assertEqual(good.json()["subtotal"], "24.00")
+
+    # ── void ───────────────────────────────────────────────────────────
+    def _void(self):
+        iid = self.client.post(INVOICES, self.body(action="create"), format="json").json()["id"]
+        Invoice.objects.filter(pk=iid).update(status="sent")   # issued → delete voids it
+        token = Invoice.objects.get(pk=iid).share_token
+        self.assertEqual(self.client.delete(f"{INVOICES}{iid}/").status_code, 204)
+        self.assertEqual(Invoice.objects.get(pk=iid).status, "void")
+        return iid, token
+
+    def test_void_invoice_has_no_share_link_in_api(self):
+        iid, _ = self._void()
+        detail = self.client.get(f"{INVOICES}{iid}/").json()
+        self.assertIsNone(detail["public_url"])
+        self.assertIsNone(detail["share_token"])
+        row = next(r for r in self.client.get(INVOICES).json()["results"] if r["id"] == iid)
+        self.assertIsNone(row["public_url"])
+        live = self.client.post(INVOICES, self.body(action="create"), format="json").json()
+        self.assertTrue(live["public_url"])
+
+    def test_void_invoice_cannot_be_sent_and_public_link_is_gone(self):
+        iid, token = self._void()
+        resp = self.client.post(f"{INVOICES}{iid}/send/")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["detail"], "A voided invoice can't be sent.")
+        self.client.credentials()
+        self.assertEqual(self.client.get(f"/api/v1/public-invoice/{token}/").status_code, 410)

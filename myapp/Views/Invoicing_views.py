@@ -1319,6 +1319,10 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if invoice.customer_id != request.user.id:
             return Response({"detail": "Forbidden."},
                             status=status.HTTP_403_FORBIDDEN)
+        if invoice.status == InvoiceStatus.VOID:
+            # Its share link no longer works, so there is nothing to send.
+            return Response({"detail": "A voided invoice can't be sent."},
+                            status=status.HTTP_400_BAD_REQUEST)
         # Refresh letterhead/payment snapshots so a logo or QR added
         # after issue time shows up in the emailed PDF. Client snapshot
         # is intentionally NOT refreshed — that's meant to stay frozen.

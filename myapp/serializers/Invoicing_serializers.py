@@ -253,13 +253,23 @@ class CustomerAllowedPaymentMethodSerializer(serializers.ModelSerializer):
 # ──────────────────────────────────────────────────────────────────────
 
 from decimal import Decimal
-from myapp.Models.Invoicing_models import Invoice, InvoiceLineItem
+from myapp.Models.Invoicing_models import Invoice, InvoiceLineItem, InvoiceStatus
 
 
 class InvoiceLineItemSerializer(serializers.ModelSerializer):
     total = serializers.DecimalField(
         max_digits=12, decimal_places=2, read_only=True,
     )
+
+    def validate_quantity(self, value):
+        """Item counts are whole numbers, 1 or more.
+
+        Checked on write only: invoices saved earlier with a decimal
+        quantity (e.g. 1.41) are left exactly as issued.
+        """
+        if value is None or value < 1 or value != value.to_integral_value():
+            raise serializers.ValidationError(self.Meta._QTY_MSG)
+        return value
 
     class Meta:
         model = InvoiceLineItem
@@ -268,6 +278,13 @@ class InvoiceLineItemSerializer(serializers.ModelSerializer):
             "quantity", "unit_price", "total",
         ]
         read_only_fields = ["id", "total"]
+        # Required: a missing quantity used to fall back to 0.
+        _QTY_MSG = "Quantity must be a whole number (1 or more)."
+        extra_kwargs = {"quantity": {
+            "required": True,
+            "error_messages": {"required": _QTY_MSG, "null": _QTY_MSG,
+                               "invalid": _QTY_MSG},
+        }}
 
 
 class InvoiceAction(models.TextChoices):
@@ -328,6 +345,15 @@ class InvoiceSerializer(serializers.ModelSerializer):
     client_name = serializers.CharField(source="client.name", read_only=True)
     company_name = serializers.CharField(source="company.name", read_only=True)
     payment_method_label = serializers.SerializerMethodField()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # A voided invoice's public link no longer works (the public view
+        # returns 410), so don't hand it out at all.
+        if instance.status == InvoiceStatus.VOID:
+            data["public_url"] = None
+            data["share_token"] = None
+        return data
 
     def get_public_url(self, obj):
         req = self.context.get("request")
